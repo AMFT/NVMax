@@ -95,6 +95,21 @@ module_param(m10_reset_wedged_on_remove, bool, 0644);
 MODULE_PARM_DESC(m10_reset_wedged_on_remove,
                  "Opt-in secondary bus reset of an isolated PEX8747 downstream port when a single Tesla M10 die wedges on remove (default: 0)");
 
+static bool m10_pex_p2p_enable;
+module_param(m10_pex_p2p_enable, bool, 0644);
+MODULE_PARM_DESC(m10_pex_p2p_enable,
+                 "Opt-in Phase 3 PEX8747 PCIe switch ACS RR/CR relaxation and <1 TiB Multicast (0x0012) lifecycle for Tesla M10 P2P (default: 0)");
+
+void nv_rs_m10_set_pex_p2p_enable(bool enable)
+{
+    WRITE_ONCE(m10_pex_p2p_enable, enable);
+}
+
+bool nv_rs_m10_get_pex_p2p_enable(void)
+{
+    return READ_ONCE(m10_pex_p2p_enable);
+}
+
 bool nv_rs_m10_ring_requested(void) { return m10_init_ring || m10_runtime; }
 
 static bool nv_rs_is_tesla_m10_pdev(const struct pci_dev *pdev)
@@ -447,20 +462,700 @@ static struct nv_rs_bound_gpu *nv_rs_bound_find_locked(struct pci_dev *pdev)
     return NULL;
 }
 
-static bool nv_rs_pdev_is_aer_fenced(struct pci_dev *pdev)
+static bool nv_rs_pdev_is_aer_fenced_locked(struct pci_dev *pdev)
 {
     struct nv_rs_bound_gpu *entry;
+
+    if (!pdev)
+        return false;
+    entry = nv_rs_bound_find_locked(pdev);
+    return entry && (entry->aer_faulted || entry->aer_perm_failed ||
+                     entry->aer_needs_rebind ||
+                     nv_rs_pci_is_aer_fenced(entry->lease));
+}
+
+static bool nv_rs_pdev_is_aer_fenced(struct pci_dev *pdev)
+{
     bool fenced;
 
     if (!pdev)
         return false;
     mutex_lock(&nv_rs_aer_lock);
-    entry = nv_rs_bound_find_locked(pdev);
-    fenced = entry && (entry->aer_faulted || entry->aer_perm_failed ||
-                       entry->aer_needs_rebind ||
-                       nv_rs_pci_is_aer_fenced(entry->lease));
+    fenced = nv_rs_pdev_is_aer_fenced_locked(pdev);
     mutex_unlock(&nv_rs_aer_lock);
     return fenced;
+}
+
+bool nv_rs_m10_peer_die_is_fenced(struct pci_dev *pdev)
+{
+    u16 cmd = 0;
+
+    if (!pdev || pci_dev_is_disconnected(pdev))
+        return true;
+    if (nv_rs_pdev_is_aer_fenced(pdev))
+        return true;
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL ||
+        cmd == 0xffff)
+        return true;
+    return false;
+}
+
+/*
+ * Phase 3 PEX8747 PCIe switch ACS (`0x000d`) & Multicast (`0x0012`) lifecycle.
+ *
+ * Guarded by `nv_rs_aer_lock` so single-die wedges (`nv_rs_pci_fence_wedged_single`),
+ * card-wide AER faults (`nv_rs_aer_error_detected`), and driver unbind (`nv_rs_remove`)
+ * atomically detach or restore switch routing without introducing new lock edges.
+ */
+#ifndef PCI_EXT_CAP_ID_ACS
+#define PCI_EXT_CAP_ID_ACS 0x000d
+#endif
+#ifndef PCI_ACS_CTRL
+#define PCI_ACS_CTRL 0x06
+#endif
+#ifndef PCI_ACS_RR
+#define PCI_ACS_RR 0x0004
+#endif
+#ifndef PCI_ACS_CR
+#define PCI_ACS_CR 0x0008
+#endif
+#ifndef PCI_EXT_CAP_ID_MCAST
+#define PCI_EXT_CAP_ID_MCAST 0x0012
+#endif
+
+#define NV_RS_MCAST_CTRL          0x06
+#define NV_RS_MCAST_CTRL_ENABLE   0x8000U
+#define NV_RS_MCAST_BASE_LO       0x08
+#define NV_RS_MCAST_BASE_HI       0x0c
+#define NV_RS_MCAST_RCV_LO        0x10
+#define NV_RS_MCAST_RCV_HI        0x14
+#define NV_RS_MCAST_OVL_LO        0x28
+#define NV_RS_MCAST_OVL_HI        0x2c
+#define NV_RS_MCAST_INDEX_MASK    0x3fU
+#define NV_RS_M10_SYS_ADDR_LIMIT  (1ULL << 40)
+#define NV_RS_MAX_PEX_DOMAINS     8
+#define NV_RS_MAX_PEX_PORTS       8
+
+struct nv_rs_pex_acs_port {
+    struct pci_dev *ds_port;
+    u16 acs_pos;
+    u16 orig_ctrl;
+};
+
+struct nv_rs_pex_mc_port {
+    struct pci_dev *die_pdev;
+    struct pci_dev *ds_port;
+    u16 mc_pos;
+    bool detached;
+    u16 orig_ctrl;
+    u32 orig_base_lo;
+    u32 orig_base_hi;
+    u32 orig_rcv_lo;
+    u32 orig_rcv_hi;
+    u32 orig_ovl_lo;
+    u32 orig_ovl_hi;
+};
+
+struct nv_rs_pex_domain {
+    bool in_use;
+    struct pci_dev *us_port;
+    unsigned int acs_refs;
+    unsigned int acs_port_count;
+    struct nv_rs_pex_acs_port acs_ports[NV_RS_MAX_PEX_PORTS];
+    bool mc_active;
+    u16 us_mc_pos;
+    u16 orig_us_ctrl;
+    u32 orig_us_base_lo;
+    u32 orig_us_base_hi;
+    u32 orig_us_rcv_lo;
+    u32 orig_us_rcv_hi;
+    unsigned int mc_port_count;
+    struct nv_rs_pex_mc_port mc_ports[NV_RS_MAX_PEX_PORTS];
+};
+
+static struct nv_rs_pex_domain nv_rs_pex_domains[NV_RS_MAX_PEX_DOMAINS];
+
+static bool nv_rs_pex_port_cfg_alive(struct pci_dev *port)
+{
+    u16 cmd = 0;
+
+    if (!port || pci_dev_is_disconnected(port))
+        return false;
+    if (pci_read_config_word(port, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL ||
+        cmd == 0xffff)
+        return false;
+    return true;
+}
+
+static int nv_rs_m10_resolve_pex_ports(struct pci_dev *die_pdev,
+                                       struct pci_dev **out_ds,
+                                       struct pci_dev **out_us)
+{
+    struct pci_dev *ds;
+    struct pci_dev *us;
+
+    if (!nv_rs_is_tesla_m10_pdev(die_pdev))
+        return -ENODEV;
+    ds = pci_upstream_bridge(die_pdev);
+    if (!ds || !pci_is_pcie(ds) || pci_pcie_type(ds) != PCI_EXP_TYPE_DOWNSTREAM)
+        return -EXDEV;
+    us = pci_upstream_bridge(ds);
+    if (!nv_rs_m10_bridge_is_switch_upstream(us) || !us->subordinate)
+        return -EXDEV;
+    if (out_ds)
+        *out_ds = ds;
+    if (out_us)
+        *out_us = us;
+    return 0;
+}
+
+static bool nv_rs_ds_port_hosts_m10(struct pci_dev *ds_port)
+{
+    struct pci_dev *child;
+
+    if (!ds_port || !pci_is_pcie(ds_port) ||
+        pci_pcie_type(ds_port) != PCI_EXP_TYPE_DOWNSTREAM ||
+        !ds_port->subordinate)
+        return false;
+    list_for_each_entry(child, &ds_port->subordinate->devices, bus_list) {
+        if (nv_rs_is_tesla_m10_pdev(child))
+            return true;
+    }
+    return false;
+}
+
+static struct nv_rs_pex_domain *nv_rs_pex_find_domain_locked(struct pci_dev *us_port,
+                                                             bool alloc_if_missing)
+{
+    int i;
+    struct nv_rs_pex_domain *free_slot = NULL;
+
+    for (i = 0; i < NV_RS_MAX_PEX_DOMAINS; i++) {
+        if (nv_rs_pex_domains[i].in_use) {
+            if (nv_rs_pex_domains[i].us_port == us_port)
+                return &nv_rs_pex_domains[i];
+        } else if (!free_slot) {
+            free_slot = &nv_rs_pex_domains[i];
+        }
+    }
+    if (alloc_if_missing && free_slot) {
+        memset(free_slot, 0, sizeof(*free_slot));
+        free_slot->in_use = true;
+        free_slot->us_port = us_port;
+        return free_slot;
+    }
+    return NULL;
+}
+
+static void nv_rs_pex_gc_domain_locked(struct nv_rs_pex_domain *dom)
+{
+    if (dom && dom->in_use && dom->acs_refs == 0 && !dom->mc_active)
+        memset(dom, 0, sizeof(*dom));
+}
+
+static void nv_rs_pex_restore_acs_dom_locked(struct nv_rs_pex_domain *dom,
+                                             bool skip_cfg_writes)
+{
+    unsigned int i;
+
+    if (!dom || !dom->in_use)
+        return;
+    if (!skip_cfg_writes) {
+        for (i = 0; i < dom->acs_port_count; i++) {
+            struct nv_rs_pex_acs_port *ap = &dom->acs_ports[i];
+            if (nv_rs_pex_port_cfg_alive(ap->ds_port))
+                pci_write_config_word(ap->ds_port,
+                                      ap->acs_pos + PCI_ACS_CTRL,
+                                      ap->orig_ctrl);
+        }
+    }
+    dom->acs_refs = 0;
+    dom->acs_port_count = 0;
+    memset(dom->acs_ports, 0, sizeof(dom->acs_ports));
+    nv_rs_pex_gc_domain_locked(dom);
+}
+
+static void nv_rs_pex_teardown_mc_dom_locked(struct nv_rs_pex_domain *dom,
+                                             bool skip_cfg_writes)
+{
+    unsigned int i;
+
+    if (!dom || !dom->in_use || !dom->mc_active)
+        return;
+    if (!skip_cfg_writes) {
+        if (nv_rs_pex_port_cfg_alive(dom->us_port)) {
+            pci_write_config_word(dom->us_port,
+                                  dom->us_mc_pos + NV_RS_MCAST_CTRL,
+                                  dom->orig_us_ctrl);
+            pci_write_config_dword(dom->us_port,
+                                   dom->us_mc_pos + NV_RS_MCAST_RCV_LO,
+                                   dom->orig_us_rcv_lo);
+            pci_write_config_dword(dom->us_port,
+                                   dom->us_mc_pos + NV_RS_MCAST_RCV_HI,
+                                   dom->orig_us_rcv_hi);
+            pci_write_config_dword(dom->us_port,
+                                   dom->us_mc_pos + NV_RS_MCAST_BASE_LO,
+                                   dom->orig_us_base_lo);
+            pci_write_config_dword(dom->us_port,
+                                   dom->us_mc_pos + NV_RS_MCAST_BASE_HI,
+                                   dom->orig_us_base_hi);
+        }
+        for (i = 0; i < dom->mc_port_count; i++) {
+            struct nv_rs_pex_mc_port *mp = &dom->mc_ports[i];
+            if (!nv_rs_pex_port_cfg_alive(mp->ds_port))
+                continue;
+            pci_write_config_word(mp->ds_port,
+                                  mp->mc_pos + NV_RS_MCAST_CTRL,
+                                  mp->orig_ctrl);
+            pci_write_config_dword(mp->ds_port,
+                                   mp->mc_pos + NV_RS_MCAST_RCV_LO,
+                                   mp->orig_rcv_lo);
+            pci_write_config_dword(mp->ds_port,
+                                   mp->mc_pos + NV_RS_MCAST_RCV_HI,
+                                   mp->orig_rcv_hi);
+            pci_write_config_dword(mp->ds_port,
+                                   mp->mc_pos + NV_RS_MCAST_OVL_LO,
+                                   mp->orig_ovl_lo);
+            pci_write_config_dword(mp->ds_port,
+                                   mp->mc_pos + NV_RS_MCAST_OVL_HI,
+                                   mp->orig_ovl_hi);
+            pci_write_config_dword(mp->ds_port,
+                                   mp->mc_pos + NV_RS_MCAST_BASE_LO,
+                                   mp->orig_base_lo);
+            pci_write_config_dword(mp->ds_port,
+                                   mp->mc_pos + NV_RS_MCAST_BASE_HI,
+                                   mp->orig_base_hi);
+        }
+    }
+    dom->mc_active = false;
+    dom->us_mc_pos = 0;
+    dom->mc_port_count = 0;
+    memset(dom->mc_ports, 0, sizeof(dom->mc_ports));
+    nv_rs_pex_gc_domain_locked(dom);
+}
+
+static int nv_rs_m10_pex_mc_detach_die_locked(struct pci_dev *die_pdev)
+{
+    int d;
+    unsigned int i, healthy_remaining = 0;
+
+    if (!die_pdev)
+        return -EINVAL;
+    for (d = 0; d < NV_RS_MAX_PEX_DOMAINS; d++) {
+        struct nv_rs_pex_domain *dom = &nv_rs_pex_domains[d];
+        bool matched = false;
+
+        if (!dom->in_use || !dom->mc_active)
+            continue;
+        for (i = 0; i < dom->mc_port_count; i++) {
+            struct nv_rs_pex_mc_port *mp = &dom->mc_ports[i];
+            if (mp->die_pdev == die_pdev) {
+                matched = true;
+                if (!mp->detached) {
+                    mp->detached = true;
+                    if (nv_rs_pex_port_cfg_alive(mp->ds_port)) {
+                        pci_write_config_dword(mp->ds_port,
+                                               mp->mc_pos + NV_RS_MCAST_RCV_LO, 0);
+                        pci_write_config_dword(mp->ds_port,
+                                               mp->mc_pos + NV_RS_MCAST_RCV_HI, 0);
+                        pci_write_config_dword(mp->ds_port,
+                                               mp->mc_pos + NV_RS_MCAST_OVL_LO, 0);
+                        pci_write_config_dword(mp->ds_port,
+                                               mp->mc_pos + NV_RS_MCAST_OVL_HI, 0);
+                        pci_write_config_word(mp->ds_port,
+                                              mp->mc_pos + NV_RS_MCAST_CTRL,
+                                              (u16)(mp->orig_ctrl & ~NV_RS_MCAST_CTRL_ENABLE));
+                    }
+                }
+            }
+            if (!mp->detached)
+                healthy_remaining++;
+        }
+        if (matched) {
+            if (healthy_remaining < 2)
+                nv_rs_pex_teardown_mc_dom_locked(dom, false);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static void nv_rs_m10_pex_domain_abort_locked(struct pci_dev *card_bridge,
+                                              bool perm_failure)
+{
+    struct nv_rs_pex_domain *dom;
+
+    if (!card_bridge)
+        return;
+    dom = nv_rs_pex_find_domain_locked(card_bridge, false);
+    if (!dom)
+        return;
+    nv_rs_pex_teardown_mc_dom_locked(dom, perm_failure);
+    /* If the domain was not yet GC'd because an ACS lease was also active, look up or use dom */
+    dom = nv_rs_pex_find_domain_locked(card_bridge, false);
+    if (dom)
+        nv_rs_pex_restore_acs_dom_locked(dom, perm_failure);
+}
+
+int nv_rs_m10_pex_acs_acquire(struct pci_dev *pdev)
+{
+    struct pci_dev *us_port = NULL;
+    struct pci_dev *ds_iter;
+    struct nv_rs_pex_domain *dom;
+    struct nv_rs_pex_acs_port staged[NV_RS_MAX_PEX_PORTS];
+    unsigned int count = 0, i;
+    int rc;
+
+    if (!READ_ONCE(m10_pex_p2p_enable))
+        return -EPERM;
+    if (!pdev)
+        return -EINVAL;
+    rc = nv_rs_m10_resolve_pex_ports(pdev, NULL, &us_port);
+    if (rc)
+        return rc;
+
+    mutex_lock(&nv_rs_aer_lock);
+    if (nv_rs_pdev_is_aer_fenced_locked(pdev) ||
+        !nv_rs_pex_port_cfg_alive(us_port)) {
+        mutex_unlock(&nv_rs_aer_lock);
+        return -EIO;
+    }
+    dom = nv_rs_pex_find_domain_locked(us_port, true);
+    if (!dom) {
+        mutex_unlock(&nv_rs_aer_lock);
+        return -ENOSPC;
+    }
+    if (dom->acs_refs > 0) {
+        dom->acs_refs++;
+        mutex_unlock(&nv_rs_aer_lock);
+        return 0;
+    }
+
+    memset(staged, 0, sizeof(staged));
+    list_for_each_entry(ds_iter, &us_port->subordinate->devices, bus_list) {
+        u16 acs_pos, ctrl = 0;
+
+        if (!nv_rs_ds_port_hosts_m10(ds_iter))
+            continue;
+        if (count >= NV_RS_MAX_PEX_PORTS) {
+            nv_rs_pex_gc_domain_locked(dom);
+            mutex_unlock(&nv_rs_aer_lock);
+            return -ENOSPC;
+        }
+        if (!nv_rs_pex_port_cfg_alive(ds_iter)) {
+            nv_rs_pex_gc_domain_locked(dom);
+            mutex_unlock(&nv_rs_aer_lock);
+            return -EIO;
+        }
+        acs_pos = pci_find_ext_capability(ds_iter, PCI_EXT_CAP_ID_ACS);
+        if (!acs_pos) {
+            nv_rs_pex_gc_domain_locked(dom);
+            mutex_unlock(&nv_rs_aer_lock);
+            return -EOPNOTSUPP;
+        }
+        if (pci_read_config_word(ds_iter, acs_pos + PCI_ACS_CTRL, &ctrl) !=
+                PCIBIOS_SUCCESSFUL ||
+            ctrl == 0xffff) {
+            nv_rs_pex_gc_domain_locked(dom);
+            mutex_unlock(&nv_rs_aer_lock);
+            return -EIO;
+        }
+        staged[count].ds_port = ds_iter;
+        staged[count].acs_pos = acs_pos;
+        staged[count].orig_ctrl = ctrl;
+        count++;
+    }
+    if (count < 2) {
+        nv_rs_pex_gc_domain_locked(dom);
+        mutex_unlock(&nv_rs_aer_lock);
+        return -EXDEV;
+    }
+
+    for (i = 0; i < count; i++) {
+        u16 desired = (u16)(staged[i].orig_ctrl & ~(u16)(PCI_ACS_RR | PCI_ACS_CR));
+        u16 verify = 0xffff;
+
+        pci_write_config_word(staged[i].ds_port,
+                              staged[i].acs_pos + PCI_ACS_CTRL, desired);
+        if (pci_read_config_word(staged[i].ds_port,
+                                 staged[i].acs_pos + PCI_ACS_CTRL,
+                                 &verify) != PCIBIOS_SUCCESSFUL ||
+            verify == 0xffff ||
+            (verify & (PCI_ACS_RR | PCI_ACS_CR)) != 0) {
+            while (i > 0) {
+                i--;
+                if (nv_rs_pex_port_cfg_alive(staged[i].ds_port))
+                    pci_write_config_word(staged[i].ds_port,
+                                          staged[i].acs_pos + PCI_ACS_CTRL,
+                                          staged[i].orig_ctrl);
+            }
+            nv_rs_pex_gc_domain_locked(dom);
+            mutex_unlock(&nv_rs_aer_lock);
+            return -EIO;
+        }
+    }
+
+    memcpy(dom->acs_ports, staged, sizeof(staged));
+    dom->acs_port_count = count;
+    dom->acs_refs = 1;
+    mutex_unlock(&nv_rs_aer_lock);
+    return 0;
+}
+
+int nv_rs_m10_pex_acs_release(struct pci_dev *pdev)
+{
+    struct pci_dev *us_port = NULL;
+    struct nv_rs_pex_domain *dom;
+    int rc;
+
+    if (!pdev)
+        return -EINVAL;
+    rc = nv_rs_m10_resolve_pex_ports(pdev, NULL, &us_port);
+    if (rc)
+        return rc;
+
+    mutex_lock(&nv_rs_aer_lock);
+    dom = nv_rs_pex_find_domain_locked(us_port, false);
+    if (!dom || dom->acs_refs == 0) {
+        mutex_unlock(&nv_rs_aer_lock);
+        return -ENOENT;
+    }
+    if (--dom->acs_refs == 0)
+        nv_rs_pex_restore_acs_dom_locked(dom, false);
+    mutex_unlock(&nv_rs_aer_lock);
+    return 0;
+}
+
+int nv_rs_m10_pex_mc_configure(unsigned long long mc_base,
+                               unsigned int index_pos,
+                               const struct nv_rs_m10_mc_target *targets,
+                               unsigned int target_count)
+{
+    struct pci_dev *shared_us = NULL;
+    struct nv_rs_pex_domain *dom;
+    struct nv_rs_pex_mc_port staged[NV_RS_MAX_PEX_PORTS];
+    u64 span;
+    u16 us_mc_pos;
+    u16 orig_us_ctrl = 0;
+    u32 orig_us_base_lo = 0, orig_us_base_hi = 0;
+    u32 orig_us_rcv_lo = 0, orig_us_rcv_hi = 0;
+    u16 verify_ctrl = 0;
+    unsigned int i, j;
+    int rc;
+
+    if (!READ_ONCE(m10_pex_p2p_enable))
+        return -EPERM;
+    if (!targets || target_count < 2 || target_count > NV_RS_MAX_PEX_PORTS)
+        return -EINVAL;
+    /* Require >= 64 KiB (2^16) window alignment and < 1 TiB GM107 SystemCoherent reach. */
+    if (index_pos < 16 || index_pos >= 40)
+        return -EINVAL;
+    span = 1ULL << index_pos;
+    if ((mc_base & (span - 1ULL)) != 0)
+        return -EINVAL;
+    if (mc_base >= NV_RS_M10_SYS_ADDR_LIMIT ||
+        span > (NV_RS_M10_SYS_ADDR_LIMIT - mc_base))
+        return -ERANGE;
+
+    memset(staged, 0, sizeof(staged));
+    for (i = 0; i < target_count; i++) {
+        struct pci_dev *die = targets[i].die_pdev;
+        struct pci_dev *ds = NULL, *us = NULL;
+        resource_size_t bar1_start, bar1_len;
+
+        if (!die)
+            return -EINVAL;
+        rc = nv_rs_m10_resolve_pex_ports(die, &ds, &us);
+        if (rc)
+            return rc;
+        if (!shared_us)
+            shared_us = us;
+        else if (us != shared_us)
+            return -EXDEV;
+
+        for (j = 0; j < i; j++) {
+            if (staged[j].die_pdev == die || staged[j].ds_port == ds)
+                return -EINVAL;
+        }
+
+        bar1_start = pci_resource_start(die, 1);
+        bar1_len = pci_resource_len(die, 1);
+        if (!(pci_resource_flags(die, 1) & IORESOURCE_MEM) ||
+            !bar1_start || bar1_len < span)
+            return -ENODEV;
+        if ((targets[i].bar1_offset & (span - 1ULL)) != 0)
+            return -EINVAL;
+        if (targets[i].bar1_offset > (u64)bar1_len - span)
+            return -ERANGE;
+
+        staged[i].die_pdev = die;
+        staged[i].ds_port = ds;
+    }
+
+    mutex_lock(&nv_rs_aer_lock);
+    if (!nv_rs_pex_port_cfg_alive(shared_us)) {
+        mutex_unlock(&nv_rs_aer_lock);
+        return -EIO;
+    }
+    us_mc_pos = pci_find_ext_capability(shared_us, PCI_EXT_CAP_ID_MCAST);
+    if (!us_mc_pos) {
+        mutex_unlock(&nv_rs_aer_lock);
+        return -EOPNOTSUPP;
+    }
+    dom = nv_rs_pex_find_domain_locked(shared_us, true);
+    if (!dom) {
+        mutex_unlock(&nv_rs_aer_lock);
+        return -ENOSPC;
+    }
+    if (dom->mc_active) {
+        mutex_unlock(&nv_rs_aer_lock);
+        return -EBUSY;
+    }
+
+    for (i = 0; i < target_count; i++) {
+        if (nv_rs_pdev_is_aer_fenced_locked(staged[i].die_pdev) ||
+            !nv_rs_pex_port_cfg_alive(staged[i].die_pdev) ||
+            !nv_rs_pex_port_cfg_alive(staged[i].ds_port)) {
+            nv_rs_pex_gc_domain_locked(dom);
+            mutex_unlock(&nv_rs_aer_lock);
+            return -EIO;
+        }
+        staged[i].mc_pos = pci_find_ext_capability(staged[i].ds_port,
+                                                   PCI_EXT_CAP_ID_MCAST);
+        if (!staged[i].mc_pos) {
+            nv_rs_pex_gc_domain_locked(dom);
+            mutex_unlock(&nv_rs_aer_lock);
+            return -EOPNOTSUPP;
+        }
+        pci_read_config_word(staged[i].ds_port,
+                             staged[i].mc_pos + NV_RS_MCAST_CTRL,
+                             &staged[i].orig_ctrl);
+        pci_read_config_dword(staged[i].ds_port,
+                              staged[i].mc_pos + NV_RS_MCAST_BASE_LO,
+                              &staged[i].orig_base_lo);
+        pci_read_config_dword(staged[i].ds_port,
+                              staged[i].mc_pos + NV_RS_MCAST_BASE_HI,
+                              &staged[i].orig_base_hi);
+        pci_read_config_dword(staged[i].ds_port,
+                              staged[i].mc_pos + NV_RS_MCAST_RCV_LO,
+                              &staged[i].orig_rcv_lo);
+        pci_read_config_dword(staged[i].ds_port,
+                              staged[i].mc_pos + NV_RS_MCAST_RCV_HI,
+                              &staged[i].orig_rcv_hi);
+        pci_read_config_dword(staged[i].ds_port,
+                              staged[i].mc_pos + NV_RS_MCAST_OVL_LO,
+                              &staged[i].orig_ovl_lo);
+        pci_read_config_dword(staged[i].ds_port,
+                              staged[i].mc_pos + NV_RS_MCAST_OVL_HI,
+                              &staged[i].orig_ovl_hi);
+    }
+
+    pci_read_config_word(shared_us, us_mc_pos + NV_RS_MCAST_CTRL, &orig_us_ctrl);
+    pci_read_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_BASE_LO, &orig_us_base_lo);
+    pci_read_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_BASE_HI, &orig_us_base_hi);
+    pci_read_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_RCV_LO, &orig_us_rcv_lo);
+    pci_read_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_RCV_HI, &orig_us_rcv_hi);
+
+    dom->mc_active = true;
+    dom->us_mc_pos = us_mc_pos;
+    dom->orig_us_ctrl = orig_us_ctrl;
+    dom->orig_us_base_lo = orig_us_base_lo;
+    dom->orig_us_base_hi = orig_us_base_hi;
+    dom->orig_us_rcv_lo = orig_us_rcv_lo;
+    dom->orig_us_rcv_hi = orig_us_rcv_hi;
+    dom->mc_port_count = target_count;
+    memcpy(dom->mc_ports, staged, sizeof(staged));
+
+    {
+        u32 base_lo = (u32)(mc_base & 0xfffff000ULL) |
+                      (index_pos & NV_RS_MCAST_INDEX_MASK);
+        u32 base_hi = (u32)(mc_base >> 32);
+
+        pci_write_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_BASE_LO, base_lo);
+        pci_write_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_BASE_HI, base_hi);
+        pci_write_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_RCV_LO,
+                               orig_us_rcv_lo | 1U);
+        pci_write_config_word(shared_us, us_mc_pos + NV_RS_MCAST_CTRL,
+                              NV_RS_MCAST_CTRL_ENABLE);
+        if (pci_read_config_word(shared_us, us_mc_pos + NV_RS_MCAST_CTRL,
+                                 &verify_ctrl) != PCIBIOS_SUCCESSFUL ||
+            verify_ctrl == 0xffff ||
+            !(verify_ctrl & NV_RS_MCAST_CTRL_ENABLE)) {
+            nv_rs_pex_teardown_mc_dom_locked(dom, false);
+            mutex_unlock(&nv_rs_aer_lock);
+            return -EIO;
+        }
+
+        for (i = 0; i < target_count; i++) {
+            u64 ovl_addr = (u64)pci_resource_start(staged[i].die_pdev, 1) +
+                           targets[i].bar1_offset;
+            u32 ovl_lo = (u32)(ovl_addr & ~0x3fULL) |
+                         (index_pos & NV_RS_MCAST_INDEX_MASK);
+            u32 ovl_hi = (u32)(ovl_addr >> 32);
+
+            pci_write_config_dword(staged[i].ds_port,
+                                   staged[i].mc_pos + NV_RS_MCAST_BASE_LO, base_lo);
+            pci_write_config_dword(staged[i].ds_port,
+                                   staged[i].mc_pos + NV_RS_MCAST_BASE_HI, base_hi);
+            pci_write_config_dword(staged[i].ds_port,
+                                   staged[i].mc_pos + NV_RS_MCAST_OVL_LO, ovl_lo);
+            pci_write_config_dword(staged[i].ds_port,
+                                   staged[i].mc_pos + NV_RS_MCAST_OVL_HI, ovl_hi);
+            pci_write_config_dword(staged[i].ds_port,
+                                   staged[i].mc_pos + NV_RS_MCAST_RCV_LO,
+                                   staged[i].orig_rcv_lo | 1U);
+            pci_write_config_word(staged[i].ds_port,
+                                  staged[i].mc_pos + NV_RS_MCAST_CTRL,
+                                  NV_RS_MCAST_CTRL_ENABLE);
+            if (pci_read_config_word(staged[i].ds_port,
+                                     staged[i].mc_pos + NV_RS_MCAST_CTRL,
+                                     &verify_ctrl) != PCIBIOS_SUCCESSFUL ||
+                verify_ctrl == 0xffff ||
+                !(verify_ctrl & NV_RS_MCAST_CTRL_ENABLE)) {
+                nv_rs_pex_teardown_mc_dom_locked(dom, false);
+                mutex_unlock(&nv_rs_aer_lock);
+                return -EIO;
+            }
+        }
+    }
+
+    mutex_unlock(&nv_rs_aer_lock);
+    return 0;
+}
+
+int nv_rs_m10_pex_mc_detach_die(struct pci_dev *pdev)
+{
+    int rc;
+
+    if (!pdev)
+        return -EINVAL;
+    mutex_lock(&nv_rs_aer_lock);
+    rc = nv_rs_m10_pex_mc_detach_die_locked(pdev);
+    mutex_unlock(&nv_rs_aer_lock);
+    return rc;
+}
+
+int nv_rs_m10_pex_mc_teardown(struct pci_dev *pdev)
+{
+    struct pci_dev *us_port = NULL;
+    struct nv_rs_pex_domain *dom;
+    int rc;
+
+    if (!pdev)
+        return -EINVAL;
+    rc = nv_rs_m10_resolve_pex_ports(pdev, NULL, &us_port);
+    if (rc)
+        return rc;
+
+    mutex_lock(&nv_rs_aer_lock);
+    dom = nv_rs_pex_find_domain_locked(us_port, false);
+    if (!dom || !dom->mc_active) {
+        mutex_unlock(&nv_rs_aer_lock);
+        return -ENOENT;
+    }
+    nv_rs_pex_teardown_mc_dom_locked(dom, false);
+    mutex_unlock(&nv_rs_aer_lock);
+    return 0;
 }
 
 static void nv_rs_bound_register(struct pci_dev *pdev, struct nv_rs_pci *lease,
@@ -495,15 +1190,31 @@ static void nv_rs_bound_register(struct pci_dev *pdev, struct nv_rs_pci *lease,
 static void nv_rs_bound_unregister(struct pci_dev *pdev)
 {
     struct nv_rs_pci *lease = NULL;
+    struct pci_dev *card_bridge = NULL;
     struct nv_rs_bound_gpu *entry;
+    bool siblings_remain = false;
+    int i;
 
     if (!pdev)
         return;
     mutex_lock(&nv_rs_aer_lock);
+    (void)nv_rs_m10_pex_mc_detach_die_locked(pdev);
     entry = nv_rs_bound_find_locked(pdev);
     if (entry) {
         lease = entry->lease;
+        card_bridge = entry->card_bridge;
         memset(entry, 0, sizeof(*entry));
+        if (card_bridge) {
+            for (i = 0; i < NV_RS_MAX_BOUND_GPUS; i++) {
+                if (nv_rs_bound_gpus[i].in_use &&
+                    nv_rs_bound_gpus[i].card_bridge == card_bridge) {
+                    siblings_remain = true;
+                    break;
+                }
+            }
+            if (!siblings_remain)
+                nv_rs_m10_pex_domain_abort_locked(card_bridge, false);
+        }
     }
     mutex_unlock(&nv_rs_aer_lock);
     if (lease)
@@ -792,6 +1503,7 @@ void nv_rs_pci_fence_wedged_single(struct pci_dev *pdev)
     if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) == PCIBIOS_SUCCESSFUL &&
         (cmd & PCI_COMMAND_MASTER))
         pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
+    (void)nv_rs_m10_pex_mc_detach_die_locked(pdev);
     mutex_unlock(&nv_rs_aer_lock);
 
     (void)nv_rs_pci_drain_trpnd_unlocked(pdev);
@@ -1205,6 +1917,8 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     }
 
     if (need_revoke) {
+        if (entry->is_m10 && entry->card_bridge)
+            nv_rs_m10_pex_domain_abort_locked(entry->card_bridge, perm_failure);
         for (i = 0; i < NV_RS_MAX_BOUND_GPUS; i++) {
             struct nv_rs_bound_gpu *e = &nv_rs_bound_gpus[i];
 

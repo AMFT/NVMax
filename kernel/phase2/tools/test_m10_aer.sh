@@ -10,7 +10,7 @@ OUT="${NV_RS_AER_TEST_OUT:-$ROOT/target/m10-aer-test}"
 mkdir -p "$OUT"
 
 CC=${CC:-cc}
-CFLAGS="-std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-format ${EXTRA_CFLAGS:-}"
+CFLAGS="-std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter ${EXTRA_CFLAGS:-}"
 INC="-I tests/pci-aer/include -I kernel-open/nvidia"
 
 for src in pci_driver.c gpu_owner.c pci_adapter.c hwmon_adapter.c rmapi_node.c uvm_node.c; do
@@ -29,3 +29,7 @@ done
 # shellcheck disable=SC2086
 "$CC" $CFLAGS $INC tests/pci-aer/owner_lifetime_tests.c -o "$OUT/owner_lifetime_tests"
 "$OUT/owner_lifetime_tests"
+
+# shellcheck disable=SC2086
+"$CC" $CFLAGS $INC tests/pci-aer/p3_pex_lifecycle_tests.c -o "$OUT/p3_pex_lifecycle_tests"
+"$OUT/p3_pex_lifecycle_tests"

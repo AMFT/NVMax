@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
 #include <linux/module.h>
+#include <linux/bug.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <linux/atomic.h>
@@ -200,7 +201,7 @@ static int runtime_kthread_fn(void *data)
     struct nv_rs_gpu_owner *owner = data;
     int err = nv_rs_gpu_first_open(&owner->key);
     int i;
-    if (!owner->runtime_parked) {
+    if (!READ_ONCE(owner->runtime_parked)) {
         owner->runtime_error = err ? err : -EIO;
         complete(&owner->runtime_ready);
     } else if (err) {
@@ -242,8 +243,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return 0;
-    if (!owner->runtime_parked) {
-        owner->runtime_parked = true;
+    if (!READ_ONCE(owner->runtime_parked)) {
+        WRITE_ONCE(owner->runtime_parked, true);
         owner->runtime_error = 0;
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
@@ -286,8 +287,8 @@ int nv_rs_runtime_park_wait_unlocked(struct nv_rs_pci *pci)
          * asked to park cannot park, so it must be told rather than left
          * waiting for a stop that will never come. */
         return -19;
-    if (!owner->runtime_parked) {
-        owner->runtime_parked = true;
+    if (!READ_ONCE(owner->runtime_parked)) {
+        WRITE_ONCE(owner->runtime_parked, true);
         owner->runtime_error = 0;
         complete(&owner->runtime_ready);
     }
@@ -344,7 +345,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
-    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
+    if (!owner || !READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
@@ -373,7 +374,7 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
-    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
+    if (!owner || !READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
@@ -420,7 +421,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_completion(&owner->runtime_gr_reset_done);
     init_completion(&owner->runtime_hshub_done);
     init_waitqueue_head(&owner->runtime_wq);
-    owner->runtime_parked = false;
+    WRITE_ONCE(owner->runtime_parked, false);
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stop_error, 0);
     owner->runtime_stop_failed = false;
@@ -523,7 +524,7 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
                 module_put(THIS_MODULE);
             }
             owner->runtime_started = false;
-            owner->runtime_parked = false;
+            WRITE_ONCE(owner->runtime_parked, false);
         } else {
             /* The teardown failed. The engine still holds its PCI pointer
              * and its reservations, so the owner is not cleared as if the
@@ -780,6 +781,9 @@ int nv_rs_gpu_owner_queue_init(void)
     cleanup_queue = alloc_ordered_workqueue("nvidia_rs_cleanup", WQ_MEM_RECLAIM);
     return cleanup_queue ? 0 : -ENOMEM;
 }
+/* Upper bound on the owner drain at unload: an owner whose cleanup never
+ * completes must not leave module unload sleeping with no diagnostic. */
+#define NV_RS_OWNER_DRAIN_TIMEOUT_MS 30000u
 void nv_rs_gpu_owner_queue_destroy(void)
 {
     /* External GPU leases pin this module, but the driver's base reference
@@ -788,9 +792,21 @@ void nv_rs_gpu_owner_queue_destroy(void)
      * cleanup can still have a delayed timer during MODULE_STATE_GOING, so
      * wait for owners before destroying the queue; destroy_workqueue alone
      * cannot drain delayed work whose timer has not yet queued the work.
-     * The final destroy also joins a worker finishing after the zero wakeup. */
+     * The final destroy also joins a worker finishing after the zero wakeup.
+     *
+     * The drain is bounded. On expiry the queue is destroyed anyway and the
+     * expiry is reported: returning without destroying it would leave a live
+     * workqueue whose worker runs module text that unload is about to free,
+     * which is worse than the teardown race this wait exists to avoid. An
+     * owner still pending at that point is wedged - its retained retry cannot
+     * complete - so the warning is what makes an otherwise silent unload
+     * hang diagnosable. */
     if (cleanup_queue) {
-        wait_event(owner_wait, atomic_read(&pending_owners) == 0);
+        if (!wait_event_timeout(owner_wait, atomic_read(&pending_owners) == 0,
+                                msecs_to_jiffies(NV_RS_OWNER_DRAIN_TIMEOUT_MS)))
+            WARN(1, "nvidia_rs: %d GPU owner(s) still pending after %u ms; "
+                    "destroying the cleanup queue anyway\n",
+                 atomic_read(&pending_owners), NV_RS_OWNER_DRAIN_TIMEOUT_MS);
         destroy_workqueue(cleanup_queue);
         cleanup_queue = NULL;
     }

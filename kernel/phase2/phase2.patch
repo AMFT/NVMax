@@ -1,8 +1,14 @@
 diff --git a/kernel-open/nvidia/gpu_owner.c b/kernel-open/nvidia/gpu_owner.c
-index b85fe70..1bdedb6 100644
+index b85fe70..acdd860 100644
 --- a/kernel-open/nvidia/gpu_owner.c
 +++ b/kernel-open/nvidia/gpu_owner.c
-@@ -6,6 +6,8 @@
+@@ -1,11 +1,14 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* OS allocation/workqueue adapters for Rust's final-reference cleanup protocol. */
+ #include <linux/module.h>
++#include <linux/bug.h>
+ #include <linux/slab.h>
+ #include <linux/workqueue.h>
  #include <linux/atomic.h>
  #include <linux/completion.h>
  #include <linux/kthread.h>
@@ -11,7 +17,7 @@ index b85fe70..1bdedb6 100644
  #include <linux/wait.h>
  #include <linux/mutex.h>
  #include <linux/interrupt.h>
-@@ -40,6 +42,8 @@ struct nv_rs_gpu_owner {
+@@ -40,6 +43,8 @@ struct nv_rs_gpu_owner {
      struct completion runtime_gr_reset_done;
      struct completion runtime_hshub_done;
      wait_queue_head_t runtime_wq;
@@ -20,7 +26,56 @@ index b85fe70..1bdedb6 100644
      bool runtime_started;
      bool runtime_parked;
      bool runtime_stop_req;
-@@ -401,6 +405,15 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+@@ -196,7 +201,7 @@ static int runtime_kthread_fn(void *data)
+     struct nv_rs_gpu_owner *owner = data;
+     int err = nv_rs_gpu_first_open(&owner->key);
+     int i;
+-    if (!owner->runtime_parked) {
++    if (!READ_ONCE(owner->runtime_parked)) {
+         owner->runtime_error = err ? err : -EIO;
+         complete(&owner->runtime_ready);
+     } else if (err) {
+@@ -238,8 +243,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
+     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+     if (!owner)
+         return 0;
+-    if (!owner->runtime_parked) {
+-        owner->runtime_parked = true;
++    if (!READ_ONCE(owner->runtime_parked)) {
++        WRITE_ONCE(owner->runtime_parked, true);
+         owner->runtime_error = 0;
+         /* Release the global RM API lock while parked so additional GPUs can initialize
+          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
+@@ -282,8 +287,8 @@ int nv_rs_runtime_park_wait_unlocked(struct nv_rs_pci *pci)
+          * asked to park cannot park, so it must be told rather than left
+          * waiting for a stop that will never come. */
+         return -19;
+-    if (!owner->runtime_parked) {
+-        owner->runtime_parked = true;
++    if (!READ_ONCE(owner->runtime_parked)) {
++        WRITE_ONCE(owner->runtime_parked, true);
+         owner->runtime_error = 0;
+         complete(&owner->runtime_ready);
+     }
+@@ -340,7 +345,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
+ {
+     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+     unsigned long left;
+-    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
++    if (!owner || !READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req))
+         return -ENODEV;
+     reinit_completion(&owner->runtime_hshub_done);
+     owner->runtime_hshub_cfg[0] = cfg0;
+@@ -369,7 +374,7 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
+ {
+     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+     unsigned long left;
+-    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
++    if (!owner || !READ_ONCE(owner->runtime_parked) || READ_ONCE(owner->runtime_stop_req))
+         return -ENODEV;
+     reinit_completion(&owner->runtime_gr_reset_done);
+     owner->runtime_gr_reset_rc = -EIO;
+@@ -401,13 +406,22 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
          mutex_unlock(&owner->runtime_lock);
          return err;
      }
@@ -36,7 +91,15 @@ index b85fe70..1bdedb6 100644
      init_completion(&owner->runtime_ready);
      init_completion(&owner->runtime_stop);
      init_completion(&owner->runtime_stopped);
-@@ -425,25 +438,39 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+     init_completion(&owner->runtime_gr_reset_done);
+     init_completion(&owner->runtime_hshub_done);
+     init_waitqueue_head(&owner->runtime_wq);
+-    owner->runtime_parked = false;
++    WRITE_ONCE(owner->runtime_parked, false);
+     owner->runtime_stop_req = false;
+     WRITE_ONCE(owner->runtime_stop_error, 0);
+     owner->runtime_stop_failed = false;
+@@ -425,25 +439,39 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
      }
      if (slot < 0) {
          mutex_unlock(&runtime_owner_lock);
@@ -77,7 +140,7 @@ index b85fe70..1bdedb6 100644
      } else {
          owner->runtime_started = true;
      }
-@@ -483,15 +510,26 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+@@ -483,15 +511,26 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
          wake_up(&owner->runtime_wq);
          complete(&owner->runtime_stop);
          wait_for_completion(&owner->runtime_stopped);
@@ -94,7 +157,8 @@ index b85fe70..1bdedb6 100644
 +                module_put(THIS_MODULE);
 +            }
              owner->runtime_started = false;
-             owner->runtime_parked = false;
+-            owner->runtime_parked = false;
++            WRITE_ONCE(owner->runtime_parked, false);
          } else {
              /* The teardown failed. The engine still holds its PCI pointer
               * and its reservations, so the owner is not cleared as if the
@@ -106,8 +170,42 @@ index b85fe70..1bdedb6 100644
               * reporting a stale success. */
              owner->runtime_stop_failed = true;
              pr_err("nvidia_rs: runtime teardown failed (%d); the owner stays started\n", err);
+@@ -742,6 +781,9 @@ int nv_rs_gpu_owner_queue_init(void)
+     cleanup_queue = alloc_ordered_workqueue("nvidia_rs_cleanup", WQ_MEM_RECLAIM);
+     return cleanup_queue ? 0 : -ENOMEM;
+ }
++/* Upper bound on the owner drain at unload: an owner whose cleanup never
++ * completes must not leave module unload sleeping with no diagnostic. */
++#define NV_RS_OWNER_DRAIN_TIMEOUT_MS 30000u
+ void nv_rs_gpu_owner_queue_destroy(void)
+ {
+     /* External GPU leases pin this module, but the driver's base reference
+@@ -750,9 +792,21 @@ void nv_rs_gpu_owner_queue_destroy(void)
+      * cleanup can still have a delayed timer during MODULE_STATE_GOING, so
+      * wait for owners before destroying the queue; destroy_workqueue alone
+      * cannot drain delayed work whose timer has not yet queued the work.
+-     * The final destroy also joins a worker finishing after the zero wakeup. */
++     * The final destroy also joins a worker finishing after the zero wakeup.
++     *
++     * The drain is bounded. On expiry the queue is destroyed anyway and the
++     * expiry is reported: returning without destroying it would leave a live
++     * workqueue whose worker runs module text that unload is about to free,
++     * which is worse than the teardown race this wait exists to avoid. An
++     * owner still pending at that point is wedged - its retained retry cannot
++     * complete - so the warning is what makes an otherwise silent unload
++     * hang diagnosable. */
+     if (cleanup_queue) {
+-        wait_event(owner_wait, atomic_read(&pending_owners) == 0);
++        if (!wait_event_timeout(owner_wait, atomic_read(&pending_owners) == 0,
++                                msecs_to_jiffies(NV_RS_OWNER_DRAIN_TIMEOUT_MS)))
++            WARN(1, "nvidia_rs: %d GPU owner(s) still pending after %u ms; "
++                    "destroying the cleanup queue anyway\n",
++                 atomic_read(&pending_owners), NV_RS_OWNER_DRAIN_TIMEOUT_MS);
+         destroy_workqueue(cleanup_queue);
+         cleanup_queue = NULL;
+     }
 diff --git a/kernel-open/nvidia/pci_driver.c b/kernel-open/nvidia/pci_driver.c
-index 830b05f..77a4c6a 100644
+index 830b05f..0882ca1 100644
 --- a/kernel-open/nvidia/pci_driver.c
 +++ b/kernel-open/nvidia/pci_driver.c
 @@ -7,6 +7,7 @@
@@ -118,7 +216,7 @@ index 830b05f..77a4c6a 100644
  #include <linux/module.h>
  #include <linux/mutex.h>
  #include <linux/slab.h>
-@@ -89,6 +90,11 @@ module_param(m10_probe_mc_reset, bool, 0400);
+@@ -89,6 +90,26 @@ module_param(m10_probe_mc_reset, bool, 0400);
  MODULE_PARM_DESC(m10_probe_mc_reset, "Observe the GM107 cold full-reset acknowledgement in the level 2 guest diagnostic");
  bool nv_rs_m10_mc_probe_requested(void) { return m10_probe_mc_reset; }
  
@@ -127,10 +225,765 @@ index 830b05f..77a4c6a 100644
 +MODULE_PARM_DESC(m10_reset_wedged_on_remove,
 +                 "Opt-in secondary bus reset of an isolated PEX8747 downstream port when a single Tesla M10 die wedges on remove (default: 0)");
 +
++static bool m10_pex_p2p_enable;
++module_param(m10_pex_p2p_enable, bool, 0644);
++MODULE_PARM_DESC(m10_pex_p2p_enable,
++                 "Opt-in Phase 3 PEX8747 PCIe switch ACS RR/CR relaxation and <1 TiB Multicast (0x0012) lifecycle for Tesla M10 P2P (default: 0)");
++
++void nv_rs_m10_set_pex_p2p_enable(bool enable)
++{
++    WRITE_ONCE(m10_pex_p2p_enable, enable);
++}
++
++bool nv_rs_m10_get_pex_p2p_enable(void)
++{
++    return READ_ONCE(m10_pex_p2p_enable);
++}
++
  bool nv_rs_m10_ring_requested(void) { return m10_init_ring || m10_runtime; }
  
  static bool nv_rs_is_tesla_m10_pdev(const struct pci_dev *pdev)
-@@ -529,6 +535,30 @@ static void nv_rs_aer_sync_device_irqs(struct pci_dev *pdev)
+@@ -441,22 +462,702 @@ static struct nv_rs_bound_gpu *nv_rs_bound_find_locked(struct pci_dev *pdev)
+     return NULL;
+ }
+ 
+-static bool nv_rs_pdev_is_aer_fenced(struct pci_dev *pdev)
++static bool nv_rs_pdev_is_aer_fenced_locked(struct pci_dev *pdev)
+ {
+     struct nv_rs_bound_gpu *entry;
++
++    if (!pdev)
++        return false;
++    entry = nv_rs_bound_find_locked(pdev);
++    return entry && (entry->aer_faulted || entry->aer_perm_failed ||
++                     entry->aer_needs_rebind ||
++                     nv_rs_pci_is_aer_fenced(entry->lease));
++}
++
++static bool nv_rs_pdev_is_aer_fenced(struct pci_dev *pdev)
++{
+     bool fenced;
+ 
+     if (!pdev)
+         return false;
+     mutex_lock(&nv_rs_aer_lock);
+-    entry = nv_rs_bound_find_locked(pdev);
+-    fenced = entry && (entry->aer_faulted || entry->aer_perm_failed ||
+-                       entry->aer_needs_rebind ||
+-                       nv_rs_pci_is_aer_fenced(entry->lease));
++    fenced = nv_rs_pdev_is_aer_fenced_locked(pdev);
+     mutex_unlock(&nv_rs_aer_lock);
+     return fenced;
+ }
+ 
++bool nv_rs_m10_peer_die_is_fenced(struct pci_dev *pdev)
++{
++    u16 cmd = 0;
++
++    if (!pdev || pci_dev_is_disconnected(pdev))
++        return true;
++    if (nv_rs_pdev_is_aer_fenced(pdev))
++        return true;
++    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL ||
++        cmd == 0xffff)
++        return true;
++    return false;
++}
++
++/*
++ * Phase 3 PEX8747 PCIe switch ACS (`0x000d`) & Multicast (`0x0012`) lifecycle.
++ *
++ * Guarded by `nv_rs_aer_lock` so single-die wedges (`nv_rs_pci_fence_wedged_single`),
++ * card-wide AER faults (`nv_rs_aer_error_detected`), and driver unbind (`nv_rs_remove`)
++ * atomically detach or restore switch routing without introducing new lock edges.
++ */
++#ifndef PCI_EXT_CAP_ID_ACS
++#define PCI_EXT_CAP_ID_ACS 0x000d
++#endif
++#ifndef PCI_ACS_CTRL
++#define PCI_ACS_CTRL 0x06
++#endif
++#ifndef PCI_ACS_RR
++#define PCI_ACS_RR 0x0004
++#endif
++#ifndef PCI_ACS_CR
++#define PCI_ACS_CR 0x0008
++#endif
++#ifndef PCI_EXT_CAP_ID_MCAST
++#define PCI_EXT_CAP_ID_MCAST 0x0012
++#endif
++
++#define NV_RS_MCAST_CTRL          0x06
++#define NV_RS_MCAST_CTRL_ENABLE   0x8000U
++#define NV_RS_MCAST_BASE_LO       0x08
++#define NV_RS_MCAST_BASE_HI       0x0c
++#define NV_RS_MCAST_RCV_LO        0x10
++#define NV_RS_MCAST_RCV_HI        0x14
++#define NV_RS_MCAST_OVL_LO        0x28
++#define NV_RS_MCAST_OVL_HI        0x2c
++#define NV_RS_MCAST_INDEX_MASK    0x3fU
++#define NV_RS_M10_SYS_ADDR_LIMIT  (1ULL << 40)
++#define NV_RS_MAX_PEX_DOMAINS     8
++#define NV_RS_MAX_PEX_PORTS       8
++
++struct nv_rs_pex_acs_port {
++    struct pci_dev *ds_port;
++    u16 acs_pos;
++    u16 orig_ctrl;
++};
++
++struct nv_rs_pex_mc_port {
++    struct pci_dev *die_pdev;
++    struct pci_dev *ds_port;
++    u16 mc_pos;
++    bool detached;
++    u16 orig_ctrl;
++    u32 orig_base_lo;
++    u32 orig_base_hi;
++    u32 orig_rcv_lo;
++    u32 orig_rcv_hi;
++    u32 orig_ovl_lo;
++    u32 orig_ovl_hi;
++};
++
++struct nv_rs_pex_domain {
++    bool in_use;
++    struct pci_dev *us_port;
++    unsigned int acs_refs;
++    unsigned int acs_port_count;
++    struct nv_rs_pex_acs_port acs_ports[NV_RS_MAX_PEX_PORTS];
++    bool mc_active;
++    u16 us_mc_pos;
++    u16 orig_us_ctrl;
++    u32 orig_us_base_lo;
++    u32 orig_us_base_hi;
++    u32 orig_us_rcv_lo;
++    u32 orig_us_rcv_hi;
++    unsigned int mc_port_count;
++    struct nv_rs_pex_mc_port mc_ports[NV_RS_MAX_PEX_PORTS];
++};
++
++static struct nv_rs_pex_domain nv_rs_pex_domains[NV_RS_MAX_PEX_DOMAINS];
++
++static bool nv_rs_pex_port_cfg_alive(struct pci_dev *port)
++{
++    u16 cmd = 0;
++
++    if (!port || pci_dev_is_disconnected(port))
++        return false;
++    if (pci_read_config_word(port, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL ||
++        cmd == 0xffff)
++        return false;
++    return true;
++}
++
++static int nv_rs_m10_resolve_pex_ports(struct pci_dev *die_pdev,
++                                       struct pci_dev **out_ds,
++                                       struct pci_dev **out_us)
++{
++    struct pci_dev *ds;
++    struct pci_dev *us;
++
++    if (!nv_rs_is_tesla_m10_pdev(die_pdev))
++        return -ENODEV;
++    ds = pci_upstream_bridge(die_pdev);
++    if (!ds || !pci_is_pcie(ds) || pci_pcie_type(ds) != PCI_EXP_TYPE_DOWNSTREAM)
++        return -EXDEV;
++    us = pci_upstream_bridge(ds);
++    if (!nv_rs_m10_bridge_is_switch_upstream(us) || !us->subordinate)
++        return -EXDEV;
++    if (out_ds)
++        *out_ds = ds;
++    if (out_us)
++        *out_us = us;
++    return 0;
++}
++
++static bool nv_rs_ds_port_hosts_m10(struct pci_dev *ds_port)
++{
++    struct pci_dev *child;
++
++    if (!ds_port || !pci_is_pcie(ds_port) ||
++        pci_pcie_type(ds_port) != PCI_EXP_TYPE_DOWNSTREAM ||
++        !ds_port->subordinate)
++        return false;
++    list_for_each_entry(child, &ds_port->subordinate->devices, bus_list) {
++        if (nv_rs_is_tesla_m10_pdev(child))
++            return true;
++    }
++    return false;
++}
++
++static struct nv_rs_pex_domain *nv_rs_pex_find_domain_locked(struct pci_dev *us_port,
++                                                             bool alloc_if_missing)
++{
++    int i;
++    struct nv_rs_pex_domain *free_slot = NULL;
++
++    for (i = 0; i < NV_RS_MAX_PEX_DOMAINS; i++) {
++        if (nv_rs_pex_domains[i].in_use) {
++            if (nv_rs_pex_domains[i].us_port == us_port)
++                return &nv_rs_pex_domains[i];
++        } else if (!free_slot) {
++            free_slot = &nv_rs_pex_domains[i];
++        }
++    }
++    if (alloc_if_missing && free_slot) {
++        memset(free_slot, 0, sizeof(*free_slot));
++        free_slot->in_use = true;
++        free_slot->us_port = us_port;
++        return free_slot;
++    }
++    return NULL;
++}
++
++static void nv_rs_pex_gc_domain_locked(struct nv_rs_pex_domain *dom)
++{
++    if (dom && dom->in_use && dom->acs_refs == 0 && !dom->mc_active)
++        memset(dom, 0, sizeof(*dom));
++}
++
++static void nv_rs_pex_restore_acs_dom_locked(struct nv_rs_pex_domain *dom,
++                                             bool skip_cfg_writes)
++{
++    unsigned int i;
++
++    if (!dom || !dom->in_use)
++        return;
++    if (!skip_cfg_writes) {
++        for (i = 0; i < dom->acs_port_count; i++) {
++            struct nv_rs_pex_acs_port *ap = &dom->acs_ports[i];
++            if (nv_rs_pex_port_cfg_alive(ap->ds_port))
++                pci_write_config_word(ap->ds_port,
++                                      ap->acs_pos + PCI_ACS_CTRL,
++                                      ap->orig_ctrl);
++        }
++    }
++    dom->acs_refs = 0;
++    dom->acs_port_count = 0;
++    memset(dom->acs_ports, 0, sizeof(dom->acs_ports));
++    nv_rs_pex_gc_domain_locked(dom);
++}
++
++static void nv_rs_pex_teardown_mc_dom_locked(struct nv_rs_pex_domain *dom,
++                                             bool skip_cfg_writes)
++{
++    unsigned int i;
++
++    if (!dom || !dom->in_use || !dom->mc_active)
++        return;
++    if (!skip_cfg_writes) {
++        if (nv_rs_pex_port_cfg_alive(dom->us_port)) {
++            pci_write_config_word(dom->us_port,
++                                  dom->us_mc_pos + NV_RS_MCAST_CTRL,
++                                  dom->orig_us_ctrl);
++            pci_write_config_dword(dom->us_port,
++                                   dom->us_mc_pos + NV_RS_MCAST_RCV_LO,
++                                   dom->orig_us_rcv_lo);
++            pci_write_config_dword(dom->us_port,
++                                   dom->us_mc_pos + NV_RS_MCAST_RCV_HI,
++                                   dom->orig_us_rcv_hi);
++            pci_write_config_dword(dom->us_port,
++                                   dom->us_mc_pos + NV_RS_MCAST_BASE_LO,
++                                   dom->orig_us_base_lo);
++            pci_write_config_dword(dom->us_port,
++                                   dom->us_mc_pos + NV_RS_MCAST_BASE_HI,
++                                   dom->orig_us_base_hi);
++        }
++        for (i = 0; i < dom->mc_port_count; i++) {
++            struct nv_rs_pex_mc_port *mp = &dom->mc_ports[i];
++            if (!nv_rs_pex_port_cfg_alive(mp->ds_port))
++                continue;
++            pci_write_config_word(mp->ds_port,
++                                  mp->mc_pos + NV_RS_MCAST_CTRL,
++                                  mp->orig_ctrl);
++            pci_write_config_dword(mp->ds_port,
++                                   mp->mc_pos + NV_RS_MCAST_RCV_LO,
++                                   mp->orig_rcv_lo);
++            pci_write_config_dword(mp->ds_port,
++                                   mp->mc_pos + NV_RS_MCAST_RCV_HI,
++                                   mp->orig_rcv_hi);
++            pci_write_config_dword(mp->ds_port,
++                                   mp->mc_pos + NV_RS_MCAST_OVL_LO,
++                                   mp->orig_ovl_lo);
++            pci_write_config_dword(mp->ds_port,
++                                   mp->mc_pos + NV_RS_MCAST_OVL_HI,
++                                   mp->orig_ovl_hi);
++            pci_write_config_dword(mp->ds_port,
++                                   mp->mc_pos + NV_RS_MCAST_BASE_LO,
++                                   mp->orig_base_lo);
++            pci_write_config_dword(mp->ds_port,
++                                   mp->mc_pos + NV_RS_MCAST_BASE_HI,
++                                   mp->orig_base_hi);
++        }
++    }
++    dom->mc_active = false;
++    dom->us_mc_pos = 0;
++    dom->mc_port_count = 0;
++    memset(dom->mc_ports, 0, sizeof(dom->mc_ports));
++    nv_rs_pex_gc_domain_locked(dom);
++}
++
++static int nv_rs_m10_pex_mc_detach_die_locked(struct pci_dev *die_pdev)
++{
++    int d;
++    unsigned int i, healthy_remaining = 0;
++
++    if (!die_pdev)
++        return -EINVAL;
++    for (d = 0; d < NV_RS_MAX_PEX_DOMAINS; d++) {
++        struct nv_rs_pex_domain *dom = &nv_rs_pex_domains[d];
++        bool matched = false;
++
++        if (!dom->in_use || !dom->mc_active)
++            continue;
++        for (i = 0; i < dom->mc_port_count; i++) {
++            struct nv_rs_pex_mc_port *mp = &dom->mc_ports[i];
++            if (mp->die_pdev == die_pdev) {
++                matched = true;
++                if (!mp->detached) {
++                    mp->detached = true;
++                    if (nv_rs_pex_port_cfg_alive(mp->ds_port)) {
++                        pci_write_config_dword(mp->ds_port,
++                                               mp->mc_pos + NV_RS_MCAST_RCV_LO, 0);
++                        pci_write_config_dword(mp->ds_port,
++                                               mp->mc_pos + NV_RS_MCAST_RCV_HI, 0);
++                        pci_write_config_dword(mp->ds_port,
++                                               mp->mc_pos + NV_RS_MCAST_OVL_LO, 0);
++                        pci_write_config_dword(mp->ds_port,
++                                               mp->mc_pos + NV_RS_MCAST_OVL_HI, 0);
++                        pci_write_config_word(mp->ds_port,
++                                              mp->mc_pos + NV_RS_MCAST_CTRL,
++                                              (u16)(mp->orig_ctrl & ~NV_RS_MCAST_CTRL_ENABLE));
++                    }
++                }
++            }
++            if (!mp->detached)
++                healthy_remaining++;
++        }
++        if (matched) {
++            if (healthy_remaining < 2)
++                nv_rs_pex_teardown_mc_dom_locked(dom, false);
++            return 0;
++        }
++    }
++    return 0;
++}
++
++static void nv_rs_m10_pex_domain_abort_locked(struct pci_dev *card_bridge,
++                                              bool perm_failure)
++{
++    struct nv_rs_pex_domain *dom;
++
++    if (!card_bridge)
++        return;
++    dom = nv_rs_pex_find_domain_locked(card_bridge, false);
++    if (!dom)
++        return;
++    nv_rs_pex_teardown_mc_dom_locked(dom, perm_failure);
++    /* If the domain was not yet GC'd because an ACS lease was also active, look up or use dom */
++    dom = nv_rs_pex_find_domain_locked(card_bridge, false);
++    if (dom)
++        nv_rs_pex_restore_acs_dom_locked(dom, perm_failure);
++}
++
++int nv_rs_m10_pex_acs_acquire(struct pci_dev *pdev)
++{
++    struct pci_dev *us_port = NULL;
++    struct pci_dev *ds_iter;
++    struct nv_rs_pex_domain *dom;
++    struct nv_rs_pex_acs_port staged[NV_RS_MAX_PEX_PORTS];
++    unsigned int count = 0, i;
++    int rc;
++
++    if (!READ_ONCE(m10_pex_p2p_enable))
++        return -EPERM;
++    if (!pdev)
++        return -EINVAL;
++    rc = nv_rs_m10_resolve_pex_ports(pdev, NULL, &us_port);
++    if (rc)
++        return rc;
++
++    mutex_lock(&nv_rs_aer_lock);
++    if (nv_rs_pdev_is_aer_fenced_locked(pdev) ||
++        !nv_rs_pex_port_cfg_alive(us_port)) {
++        mutex_unlock(&nv_rs_aer_lock);
++        return -EIO;
++    }
++    dom = nv_rs_pex_find_domain_locked(us_port, true);
++    if (!dom) {
++        mutex_unlock(&nv_rs_aer_lock);
++        return -ENOSPC;
++    }
++    if (dom->acs_refs > 0) {
++        dom->acs_refs++;
++        mutex_unlock(&nv_rs_aer_lock);
++        return 0;
++    }
++
++    memset(staged, 0, sizeof(staged));
++    list_for_each_entry(ds_iter, &us_port->subordinate->devices, bus_list) {
++        u16 acs_pos, ctrl = 0;
++
++        if (!nv_rs_ds_port_hosts_m10(ds_iter))
++            continue;
++        if (count >= NV_RS_MAX_PEX_PORTS) {
++            nv_rs_pex_gc_domain_locked(dom);
++            mutex_unlock(&nv_rs_aer_lock);
++            return -ENOSPC;
++        }
++        if (!nv_rs_pex_port_cfg_alive(ds_iter)) {
++            nv_rs_pex_gc_domain_locked(dom);
++            mutex_unlock(&nv_rs_aer_lock);
++            return -EIO;
++        }
++        acs_pos = pci_find_ext_capability(ds_iter, PCI_EXT_CAP_ID_ACS);
++        if (!acs_pos) {
++            nv_rs_pex_gc_domain_locked(dom);
++            mutex_unlock(&nv_rs_aer_lock);
++            return -EOPNOTSUPP;
++        }
++        if (pci_read_config_word(ds_iter, acs_pos + PCI_ACS_CTRL, &ctrl) !=
++                PCIBIOS_SUCCESSFUL ||
++            ctrl == 0xffff) {
++            nv_rs_pex_gc_domain_locked(dom);
++            mutex_unlock(&nv_rs_aer_lock);
++            return -EIO;
++        }
++        staged[count].ds_port = ds_iter;
++        staged[count].acs_pos = acs_pos;
++        staged[count].orig_ctrl = ctrl;
++        count++;
++    }
++    if (count < 2) {
++        nv_rs_pex_gc_domain_locked(dom);
++        mutex_unlock(&nv_rs_aer_lock);
++        return -EXDEV;
++    }
++
++    for (i = 0; i < count; i++) {
++        u16 desired = (u16)(staged[i].orig_ctrl & ~(u16)(PCI_ACS_RR | PCI_ACS_CR));
++        u16 verify = 0xffff;
++
++        pci_write_config_word(staged[i].ds_port,
++                              staged[i].acs_pos + PCI_ACS_CTRL, desired);
++        if (pci_read_config_word(staged[i].ds_port,
++                                 staged[i].acs_pos + PCI_ACS_CTRL,
++                                 &verify) != PCIBIOS_SUCCESSFUL ||
++            verify == 0xffff ||
++            (verify & (PCI_ACS_RR | PCI_ACS_CR)) != 0) {
++            while (i > 0) {
++                i--;
++                if (nv_rs_pex_port_cfg_alive(staged[i].ds_port))
++                    pci_write_config_word(staged[i].ds_port,
++                                          staged[i].acs_pos + PCI_ACS_CTRL,
++                                          staged[i].orig_ctrl);
++            }
++            nv_rs_pex_gc_domain_locked(dom);
++            mutex_unlock(&nv_rs_aer_lock);
++            return -EIO;
++        }
++    }
++
++    memcpy(dom->acs_ports, staged, sizeof(staged));
++    dom->acs_port_count = count;
++    dom->acs_refs = 1;
++    mutex_unlock(&nv_rs_aer_lock);
++    return 0;
++}
++
++int nv_rs_m10_pex_acs_release(struct pci_dev *pdev)
++{
++    struct pci_dev *us_port = NULL;
++    struct nv_rs_pex_domain *dom;
++    int rc;
++
++    if (!pdev)
++        return -EINVAL;
++    rc = nv_rs_m10_resolve_pex_ports(pdev, NULL, &us_port);
++    if (rc)
++        return rc;
++
++    mutex_lock(&nv_rs_aer_lock);
++    dom = nv_rs_pex_find_domain_locked(us_port, false);
++    if (!dom || dom->acs_refs == 0) {
++        mutex_unlock(&nv_rs_aer_lock);
++        return -ENOENT;
++    }
++    if (--dom->acs_refs == 0)
++        nv_rs_pex_restore_acs_dom_locked(dom, false);
++    mutex_unlock(&nv_rs_aer_lock);
++    return 0;
++}
++
++int nv_rs_m10_pex_mc_configure(unsigned long long mc_base,
++                               unsigned int index_pos,
++                               const struct nv_rs_m10_mc_target *targets,
++                               unsigned int target_count)
++{
++    struct pci_dev *shared_us = NULL;
++    struct nv_rs_pex_domain *dom;
++    struct nv_rs_pex_mc_port staged[NV_RS_MAX_PEX_PORTS];
++    u64 span;
++    u16 us_mc_pos;
++    u16 orig_us_ctrl = 0;
++    u32 orig_us_base_lo = 0, orig_us_base_hi = 0;
++    u32 orig_us_rcv_lo = 0, orig_us_rcv_hi = 0;
++    u16 verify_ctrl = 0;
++    unsigned int i, j;
++    int rc;
++
++    if (!READ_ONCE(m10_pex_p2p_enable))
++        return -EPERM;
++    if (!targets || target_count < 2 || target_count > NV_RS_MAX_PEX_PORTS)
++        return -EINVAL;
++    /* Require >= 64 KiB (2^16) window alignment and < 1 TiB GM107 SystemCoherent reach. */
++    if (index_pos < 16 || index_pos >= 40)
++        return -EINVAL;
++    span = 1ULL << index_pos;
++    if ((mc_base & (span - 1ULL)) != 0)
++        return -EINVAL;
++    if (mc_base >= NV_RS_M10_SYS_ADDR_LIMIT ||
++        span > (NV_RS_M10_SYS_ADDR_LIMIT - mc_base))
++        return -ERANGE;
++
++    memset(staged, 0, sizeof(staged));
++    for (i = 0; i < target_count; i++) {
++        struct pci_dev *die = targets[i].die_pdev;
++        struct pci_dev *ds = NULL, *us = NULL;
++        resource_size_t bar1_start, bar1_len;
++
++        if (!die)
++            return -EINVAL;
++        rc = nv_rs_m10_resolve_pex_ports(die, &ds, &us);
++        if (rc)
++            return rc;
++        if (!shared_us)
++            shared_us = us;
++        else if (us != shared_us)
++            return -EXDEV;
++
++        for (j = 0; j < i; j++) {
++            if (staged[j].die_pdev == die || staged[j].ds_port == ds)
++                return -EINVAL;
++        }
++
++        bar1_start = pci_resource_start(die, 1);
++        bar1_len = pci_resource_len(die, 1);
++        if (!(pci_resource_flags(die, 1) & IORESOURCE_MEM) ||
++            !bar1_start || bar1_len < span)
++            return -ENODEV;
++        if ((targets[i].bar1_offset & (span - 1ULL)) != 0)
++            return -EINVAL;
++        if (targets[i].bar1_offset > (u64)bar1_len - span)
++            return -ERANGE;
++
++        staged[i].die_pdev = die;
++        staged[i].ds_port = ds;
++    }
++
++    mutex_lock(&nv_rs_aer_lock);
++    if (!nv_rs_pex_port_cfg_alive(shared_us)) {
++        mutex_unlock(&nv_rs_aer_lock);
++        return -EIO;
++    }
++    us_mc_pos = pci_find_ext_capability(shared_us, PCI_EXT_CAP_ID_MCAST);
++    if (!us_mc_pos) {
++        mutex_unlock(&nv_rs_aer_lock);
++        return -EOPNOTSUPP;
++    }
++    dom = nv_rs_pex_find_domain_locked(shared_us, true);
++    if (!dom) {
++        mutex_unlock(&nv_rs_aer_lock);
++        return -ENOSPC;
++    }
++    if (dom->mc_active) {
++        mutex_unlock(&nv_rs_aer_lock);
++        return -EBUSY;
++    }
++
++    for (i = 0; i < target_count; i++) {
++        if (nv_rs_pdev_is_aer_fenced_locked(staged[i].die_pdev) ||
++            !nv_rs_pex_port_cfg_alive(staged[i].die_pdev) ||
++            !nv_rs_pex_port_cfg_alive(staged[i].ds_port)) {
++            nv_rs_pex_gc_domain_locked(dom);
++            mutex_unlock(&nv_rs_aer_lock);
++            return -EIO;
++        }
++        staged[i].mc_pos = pci_find_ext_capability(staged[i].ds_port,
++                                                   PCI_EXT_CAP_ID_MCAST);
++        if (!staged[i].mc_pos) {
++            nv_rs_pex_gc_domain_locked(dom);
++            mutex_unlock(&nv_rs_aer_lock);
++            return -EOPNOTSUPP;
++        }
++        pci_read_config_word(staged[i].ds_port,
++                             staged[i].mc_pos + NV_RS_MCAST_CTRL,
++                             &staged[i].orig_ctrl);
++        pci_read_config_dword(staged[i].ds_port,
++                              staged[i].mc_pos + NV_RS_MCAST_BASE_LO,
++                              &staged[i].orig_base_lo);
++        pci_read_config_dword(staged[i].ds_port,
++                              staged[i].mc_pos + NV_RS_MCAST_BASE_HI,
++                              &staged[i].orig_base_hi);
++        pci_read_config_dword(staged[i].ds_port,
++                              staged[i].mc_pos + NV_RS_MCAST_RCV_LO,
++                              &staged[i].orig_rcv_lo);
++        pci_read_config_dword(staged[i].ds_port,
++                              staged[i].mc_pos + NV_RS_MCAST_RCV_HI,
++                              &staged[i].orig_rcv_hi);
++        pci_read_config_dword(staged[i].ds_port,
++                              staged[i].mc_pos + NV_RS_MCAST_OVL_LO,
++                              &staged[i].orig_ovl_lo);
++        pci_read_config_dword(staged[i].ds_port,
++                              staged[i].mc_pos + NV_RS_MCAST_OVL_HI,
++                              &staged[i].orig_ovl_hi);
++    }
++
++    pci_read_config_word(shared_us, us_mc_pos + NV_RS_MCAST_CTRL, &orig_us_ctrl);
++    pci_read_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_BASE_LO, &orig_us_base_lo);
++    pci_read_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_BASE_HI, &orig_us_base_hi);
++    pci_read_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_RCV_LO, &orig_us_rcv_lo);
++    pci_read_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_RCV_HI, &orig_us_rcv_hi);
++
++    dom->mc_active = true;
++    dom->us_mc_pos = us_mc_pos;
++    dom->orig_us_ctrl = orig_us_ctrl;
++    dom->orig_us_base_lo = orig_us_base_lo;
++    dom->orig_us_base_hi = orig_us_base_hi;
++    dom->orig_us_rcv_lo = orig_us_rcv_lo;
++    dom->orig_us_rcv_hi = orig_us_rcv_hi;
++    dom->mc_port_count = target_count;
++    memcpy(dom->mc_ports, staged, sizeof(staged));
++
++    {
++        u32 base_lo = (u32)(mc_base & 0xfffff000ULL) |
++                      (index_pos & NV_RS_MCAST_INDEX_MASK);
++        u32 base_hi = (u32)(mc_base >> 32);
++
++        pci_write_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_BASE_LO, base_lo);
++        pci_write_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_BASE_HI, base_hi);
++        pci_write_config_dword(shared_us, us_mc_pos + NV_RS_MCAST_RCV_LO,
++                               orig_us_rcv_lo | 1U);
++        pci_write_config_word(shared_us, us_mc_pos + NV_RS_MCAST_CTRL,
++                              NV_RS_MCAST_CTRL_ENABLE);
++        if (pci_read_config_word(shared_us, us_mc_pos + NV_RS_MCAST_CTRL,
++                                 &verify_ctrl) != PCIBIOS_SUCCESSFUL ||
++            verify_ctrl == 0xffff ||
++            !(verify_ctrl & NV_RS_MCAST_CTRL_ENABLE)) {
++            nv_rs_pex_teardown_mc_dom_locked(dom, false);
++            mutex_unlock(&nv_rs_aer_lock);
++            return -EIO;
++        }
++
++        for (i = 0; i < target_count; i++) {
++            u64 ovl_addr = (u64)pci_resource_start(staged[i].die_pdev, 1) +
++                           targets[i].bar1_offset;
++            u32 ovl_lo = (u32)(ovl_addr & ~0x3fULL) |
++                         (index_pos & NV_RS_MCAST_INDEX_MASK);
++            u32 ovl_hi = (u32)(ovl_addr >> 32);
++
++            pci_write_config_dword(staged[i].ds_port,
++                                   staged[i].mc_pos + NV_RS_MCAST_BASE_LO, base_lo);
++            pci_write_config_dword(staged[i].ds_port,
++                                   staged[i].mc_pos + NV_RS_MCAST_BASE_HI, base_hi);
++            pci_write_config_dword(staged[i].ds_port,
++                                   staged[i].mc_pos + NV_RS_MCAST_OVL_LO, ovl_lo);
++            pci_write_config_dword(staged[i].ds_port,
++                                   staged[i].mc_pos + NV_RS_MCAST_OVL_HI, ovl_hi);
++            pci_write_config_dword(staged[i].ds_port,
++                                   staged[i].mc_pos + NV_RS_MCAST_RCV_LO,
++                                   staged[i].orig_rcv_lo | 1U);
++            pci_write_config_word(staged[i].ds_port,
++                                  staged[i].mc_pos + NV_RS_MCAST_CTRL,
++                                  NV_RS_MCAST_CTRL_ENABLE);
++            if (pci_read_config_word(staged[i].ds_port,
++                                     staged[i].mc_pos + NV_RS_MCAST_CTRL,
++                                     &verify_ctrl) != PCIBIOS_SUCCESSFUL ||
++                verify_ctrl == 0xffff ||
++                !(verify_ctrl & NV_RS_MCAST_CTRL_ENABLE)) {
++                nv_rs_pex_teardown_mc_dom_locked(dom, false);
++                mutex_unlock(&nv_rs_aer_lock);
++                return -EIO;
++            }
++        }
++    }
++
++    mutex_unlock(&nv_rs_aer_lock);
++    return 0;
++}
++
++int nv_rs_m10_pex_mc_detach_die(struct pci_dev *pdev)
++{
++    int rc;
++
++    if (!pdev)
++        return -EINVAL;
++    mutex_lock(&nv_rs_aer_lock);
++    rc = nv_rs_m10_pex_mc_detach_die_locked(pdev);
++    mutex_unlock(&nv_rs_aer_lock);
++    return rc;
++}
++
++int nv_rs_m10_pex_mc_teardown(struct pci_dev *pdev)
++{
++    struct pci_dev *us_port = NULL;
++    struct nv_rs_pex_domain *dom;
++    int rc;
++
++    if (!pdev)
++        return -EINVAL;
++    rc = nv_rs_m10_resolve_pex_ports(pdev, NULL, &us_port);
++    if (rc)
++        return rc;
++
++    mutex_lock(&nv_rs_aer_lock);
++    dom = nv_rs_pex_find_domain_locked(us_port, false);
++    if (!dom || !dom->mc_active) {
++        mutex_unlock(&nv_rs_aer_lock);
++        return -ENOENT;
++    }
++    nv_rs_pex_teardown_mc_dom_locked(dom, false);
++    mutex_unlock(&nv_rs_aer_lock);
++    return 0;
++}
++
+ static void nv_rs_bound_register(struct pci_dev *pdev, struct nv_rs_pci *lease,
+                                  struct nv_rs_gpu_owner *owner)
+ {
+@@ -489,15 +1190,31 @@ static void nv_rs_bound_register(struct pci_dev *pdev, struct nv_rs_pci *lease,
+ static void nv_rs_bound_unregister(struct pci_dev *pdev)
+ {
+     struct nv_rs_pci *lease = NULL;
++    struct pci_dev *card_bridge = NULL;
+     struct nv_rs_bound_gpu *entry;
++    bool siblings_remain = false;
++    int i;
+ 
+     if (!pdev)
+         return;
+     mutex_lock(&nv_rs_aer_lock);
++    (void)nv_rs_m10_pex_mc_detach_die_locked(pdev);
+     entry = nv_rs_bound_find_locked(pdev);
+     if (entry) {
+         lease = entry->lease;
++        card_bridge = entry->card_bridge;
+         memset(entry, 0, sizeof(*entry));
++        if (card_bridge) {
++            for (i = 0; i < NV_RS_MAX_BOUND_GPUS; i++) {
++                if (nv_rs_bound_gpus[i].in_use &&
++                    nv_rs_bound_gpus[i].card_bridge == card_bridge) {
++                    siblings_remain = true;
++                    break;
++                }
++            }
++            if (!siblings_remain)
++                nv_rs_m10_pex_domain_abort_locked(card_bridge, false);
++        }
+     }
+     mutex_unlock(&nv_rs_aer_lock);
+     if (lease)
+@@ -529,6 +1246,30 @@ static void nv_rs_aer_sync_device_irqs(struct pci_dev *pdev)
      }
  }
  
@@ -161,8 +1014,11 @@ index 830b05f..77a4c6a 100644
  static void nv_rs_aer_fence_domain_locked(struct nv_rs_bound_gpu *src,
                                            bool perm_failure)
  {
-@@ -764,10 +794,87 @@ void nv_rs_pci_fence_wedged_single(struct pci_dev *pdev)
+@@ -762,12 +1503,90 @@ void nv_rs_pci_fence_wedged_single(struct pci_dev *pdev)
+     if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) == PCIBIOS_SUCCESSFUL &&
+         (cmd & PCI_COMMAND_MASTER))
          pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
++    (void)nv_rs_m10_pex_mc_detach_die_locked(pdev);
      mutex_unlock(&nv_rs_aer_lock);
  
 +    (void)nv_rs_pci_drain_trpnd_unlocked(pdev);
@@ -249,7 +1105,7 @@ index 830b05f..77a4c6a 100644
  static void nv_rs_remove(struct pci_dev *pdev)
  {
      struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
-@@ -785,6 +892,13 @@ static void nv_rs_remove(struct pci_dev *pdev)
+@@ -785,6 +1604,13 @@ static void nv_rs_remove(struct pci_dev *pdev)
                   "nvidia_rs: runtime teardown failed (%d) during remove; fencing wedged die %s (siblings untouched)\n",
                   stop_err, pci_name(pdev));
          nv_rs_pci_fence_wedged_single(pdev);
@@ -263,7 +1119,16 @@ index 830b05f..77a4c6a 100644
      }
      nv_rs_bound_unregister(pdev);
      pci_set_drvdata(pdev, NULL);
-@@ -1106,10 +1220,11 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
+@@ -1091,6 +1917,8 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
+     }
+ 
+     if (need_revoke) {
++        if (entry->is_m10 && entry->card_bridge)
++            nv_rs_m10_pex_domain_abort_locked(entry->card_bridge, perm_failure);
+         for (i = 0; i < NV_RS_MAX_BOUND_GPUS; i++) {
+             struct nv_rs_bound_gpu *e = &nv_rs_bound_gpus[i];
+ 
+@@ -1106,10 +1934,11 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      if (!need_revoke)
          return res;
  
@@ -278,7 +1143,7 @@ index 830b05f..77a4c6a 100644
          if (nv_rs_rmapi_revoke_pci_io(sib_devs[i]))
              had_open_io = true;
          nv_rs_aer_sync_device_irqs(sib_devs[i]);
-@@ -1135,6 +1250,27 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
+@@ -1135,6 +1964,27 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
      return res;
  }
  
@@ -306,7 +1171,7 @@ index 830b05f..77a4c6a 100644
  static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
  {
      struct nv_rs_bound_gpu *entry;
-@@ -1164,8 +1300,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
+@@ -1164,8 +2014,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
          dev_err(&pdev->dev,
                  "nvidia_rs: PCIe AER slot_reset pci_enable_device_mem failed (%d)\n",
                  err);
@@ -316,7 +1181,7 @@ index 830b05f..77a4c6a 100644
          return PCI_ERS_RESULT_DISCONNECT;
      }
      entry->aer_disabled = false;
-@@ -1179,8 +1314,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
+@@ -1179,8 +2028,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
          dev_err(&pdev->dev,
                  "nvidia_rs: PCIe AER slot_reset BAR0 BOOT0 check failed (err=%d boot0=0x%08x); failing closed across fault domain\n",
                  err, boot0);
@@ -327,20 +1192,38 @@ index 830b05f..77a4c6a 100644
      }
      if (!entry->aer_needs_rebind)
 diff --git a/kernel-open/nvidia/pci_driver.h b/kernel-open/nvidia/pci_driver.h
-index 38ce1cc..e2ae35c 100644
+index 38ce1cc..e06abf4 100644
 --- a/kernel-open/nvidia/pci_driver.h
 +++ b/kernel-open/nvidia/pci_driver.h
-@@ -28,6 +28,8 @@ static inline bool nv_rs_is_gm107_boot_id(unsigned int boot0)
+@@ -26,8 +26,26 @@ static inline bool nv_rs_is_gm107_boot_id(unsigned int boot0)
+ }
+ 
  struct pci_dev;
++struct nv_rs_m10_mc_target {
++    struct pci_dev *die_pdev;
++    unsigned long long bar1_offset;
++};
++
  bool nv_rs_is_hypervisor(void);
  void nv_rs_pci_fence_wedged_single(struct pci_dev *pdev);
 +bool nv_rs_m10_can_reset_single_die_bus(struct pci_dev *pdev);
 +int nv_rs_m10_try_reset_wedged_die_bus(struct pci_dev *pdev);
++void nv_rs_m10_set_pex_p2p_enable(bool enable);
++bool nv_rs_m10_get_pex_p2p_enable(void);
++int nv_rs_m10_pex_acs_acquire(struct pci_dev *pdev);
++int nv_rs_m10_pex_acs_release(struct pci_dev *pdev);
++int nv_rs_m10_pex_mc_configure(unsigned long long mc_base,
++                               unsigned int index_pos,
++                               const struct nv_rs_m10_mc_target *targets,
++                               unsigned int target_count);
++int nv_rs_m10_pex_mc_detach_die(struct pci_dev *pdev);
++int nv_rs_m10_pex_mc_teardown(struct pci_dev *pdev);
++bool nv_rs_m10_peer_die_is_fenced(struct pci_dev *pdev);
  int nv_rs_pci_driver_register(void);
  void nv_rs_pci_driver_unregister(void);
  #endif
 diff --git a/kernel-open/nvidia/rmapi_node.c b/kernel-open/nvidia/rmapi_node.c
-index 3a67663..7f5788f 100644
+index 3a67663..c52959f 100644
 --- a/kernel-open/nvidia/rmapi_node.c
 +++ b/kernel-open/nvidia/rmapi_node.c
 @@ -144,6 +144,7 @@ struct nv_rs_rmapi_gpu_node {
@@ -351,6 +1234,24 @@ index 3a67663..7f5788f 100644
      /* Monotonic revocation sequence incremented under nv_rs_rmapi_lock on
       * every AER fence or GPU removal; lets nv_rs_rmapi_mmap() detect a race
       * with remap_pfn_range() after dropping nv_rs_rmapi_lock. */
+@@ -344,7 +345,7 @@ static bool nv_rs_sysmem_needs_dma32(u32 gpu_id)
+             pdev->device != 0x13bd || pdev->subsystem_vendor != PCI_VENDOR_ID_NVIDIA ||
+             pdev->subsystem_device != 0x1160)
+             continue;
+-        if (pci_domain_nr(pdev->bus) == (gpu_id >> 16) &&
++        if (pci_domain_nr(pdev->bus) == (int)(gpu_id >> 16) &&
+             pdev->bus->number == ((gpu_id >> 8) & 0xff) &&
+             PCI_SLOT(pdev->devfn) == (gpu_id & 0xff))
+             return pdev->dev.coherent_dma_mask == DMA_BIT_MASK(32);
+@@ -827,7 +828,7 @@ u32 nv_rs_rmapi_os_userd_target(u32 gpu, u64 owner, s32 descriptor, u64 aperture
+     }
+     node = &nv_rs_rmapi_gpu_nodes[context->gpu];
+     if (!node->live || node->io_fenced || node->generation != context->generation || !node->pdev ||
+-        pci_domain_nr(node->pdev->bus) != (gpu >> 16) ||
++        pci_domain_nr(node->pdev->bus) != (int)(gpu >> 16) ||
+         node->pdev->bus->number != ((gpu >> 8) & 0xff) ||
+         PCI_SLOT(node->pdev->devfn) != (gpu & 0xff) ||
+         !node->bar1 || node->bar1_size < PAGE_SIZE || page > node->bar1_size - PAGE_SIZE)
 @@ -976,6 +977,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
      put_pid(context->opener_tgid);
      if (context->control)
@@ -446,7 +1347,7 @@ index f186580..03e6c6a 100644
  u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
  #endif
 diff --git a/kernel-open/nvidia/uvm_node.c b/kernel-open/nvidia/uvm_node.c
-index 197f1e1..b30cc4a 100644
+index 197f1e1..c54d027 100644
 --- a/kernel-open/nvidia/uvm_node.c
 +++ b/kernel-open/nvidia/uvm_node.c
 @@ -324,10 +324,31 @@ bool nv_rs_rmapi_map_uvm_page(void *owner, u64 token, u64 index, u64 *dma)
@@ -485,11 +1386,2364 @@ index 197f1e1..b30cc4a 100644
  }
  
  void nv_rs_uvm_maxwell_close(void *opaque)
+@@ -336,6 +357,8 @@ void nv_rs_uvm_maxwell_close(void *opaque)
+     struct maxwell_ram_page *pin;
+     unsigned long index;
+     xa_for_each(&owner->pinned, index, pin) {
++        /* xa_for_each assigns index; nothing in this teardown reads it. */
++        (void)index;
+         dma_unmap_page(owner->device, pin->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
+         put_page(pin->page);
+         kfree(pin);
+diff --git a/src/nvidia/kernel/uvm_node.rs b/src/nvidia/kernel/uvm_node.rs
+index d245d83..185acd9 100644
+--- a/src/nvidia/kernel/uvm_node.rs
++++ b/src/nvidia/kernel/uvm_node.rs
+@@ -340,7 +340,7 @@ impl Backend for KernelUvmBackend {
+             return Ok(status::INVALID_STATE);
+         };
+         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
+-        if is_peer_vram && !tree.maxwell_dma.is_null() { return Ok(status::NOT_SUPPORTED); }
++        let is_maxwell = !tree.maxwell_dma.is_null();
+         let peer_id = if is_peer_vram {
+             let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })
+             else {
+@@ -350,6 +350,42 @@ impl Backend for KernelUvmBackend {
+         } else {
+             0
+         };
++        if is_peer_vram && is_maxwell {
++            // Maxwell MMU v1 4 KiB peer VRAM mapping (`NV_MMU_PTE_APERTURE_PEER_MEMORY`):
++            // fail closed on out-of-range peer ID (> 7), >= 128 GiB peer offset,
++            // non-4K alignment, non-pitch/compressed formats, >= 1 TiB VA, or big-page PDEs.
++            if attributes.format_type != 0 || attributes.compression_type != 0 {
++                return Ok(status::NOT_SUPPORTED);
++            }
++            if peer_id > mmu_v1::MAX_PEER_ID {
++                return Ok(status::INVALID_ARGUMENT);
++            }
++            if ((base | length | offset | token_or_vram) & (PAGE_4K - 1)) != 0 {
++                return Ok(status::INVALID_ARGUMENT);
++            }
++            if base
++                .checked_add(length)
++                .is_none_or(|end| end > mmu_v1::SYS_ADDR_LIMIT)
++            {
++                return Ok(status::INVALID_ARGUMENT);
++            }
++            let Some(phys_end) = token_or_vram
++                .checked_add(offset)
++                .and_then(|start| start.checked_add(length))
++            else {
++                return Ok(status::INVALID_ARGUMENT);
++            };
++            if phys_end > mmu_v1::PEER_ADDR_LIMIT {
++                return Ok(status::INVALID_ARGUMENT);
++            }
++            let mut probe = 0u64;
++            while probe < length {
++                if tree.maxwell_has_big_page_pde(base + probe) {
++                    return Ok(status::NOT_SUPPORTED);
++                }
++                probe += PAGE_4K;
++            }
++        }
+         let pte_is_video = is_video && !is_peer_vram;
+         let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
+             attributes.mapping_type,
+@@ -357,7 +393,7 @@ impl Backend for KernelUvmBackend {
+             pte_is_video,
+         );
+         if is_peer_vram {
+-            // Hardware GV100 PCIe P2P Mailbox (`NV_MMU_VER2_PTE_APERTURE_PEER_MEMORY`):
++            // Hardware PCIe P2P Mailbox (`NV_MMU_PTE_APERTURE_PEER_MEMORY`):
+             // uncached in local L2 (`VOL=1`), PCIe atomics disabled (`ATOMIC_DISABLE=1`).
+             cached = false;
+             if matches!(prot, Protection::ReadWriteAtomic) {
+@@ -376,7 +412,11 @@ impl Backend for KernelUvmBackend {
+         let mut cur = 0u64;
+         while cur < length {
+             let va = base + cur;
+-            if is_video && (va & (PAGE_2M - 1)) == 0 && (length - cur) >= PAGE_2M {
++            if is_video
++                && !is_maxwell
++                && (va & (PAGE_2M - 1)) == 0
++                && (length - cur) >= PAGE_2M
++            {
+                 let phys = token_or_vram + offset + cur;
+                 if (phys & (PAGE_2M - 1)) == 0 {
+                     let pte = if is_peer_vram {
+@@ -397,12 +437,11 @@ impl Backend for KernelUvmBackend {
+             let page_idx = cur / PAGE_4K;
+             let mapped = if is_peer_vram {
+                 let phys = token_or_vram + offset + cur;
+-                let pte = mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind);
+-                tree.write_pte_4k(va, pte)
++                tree.map_page_4k_peer(va, peer_id, phys, prot, cached, kind)
+             } else if is_video {
+                 let phys = token_or_vram + offset + cur;
+                 tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
+-            } else if !tree.maxwell_dma.is_null() {
++            } else if is_maxwell {
+                 let mut dma = 0;
+                 if !unsafe { nv_rs_rmapi_map_uvm_page(tree.maxwell_dma, token_or_vram, start_page + page_idx, &mut dma) } {
+                     return Ok(status::INVALID_ARGUMENT);
+diff --git a/src/nvidia/kernel/uvm_page_tree.rs b/src/nvidia/kernel/uvm_page_tree.rs
+index a353611..f5912a3 100644
+--- a/src/nvidia/kernel/uvm_page_tree.rs
++++ b/src/nvidia/kernel/uvm_page_tree.rs
+@@ -271,6 +271,197 @@ impl SysmemPageTree {
+         false
+     }
+ 
++    fn maxwell_read_pde(&self, va: u64) -> Option<u64> {
++        if !self.active || self.maxwell_dma.is_null() {
++            return None;
++        }
++        let walk = gm107::walk_va(va, 17).ok()?;
++        let root = *self.pages.as_slice().first()?;
++        if root.cpu.is_null() || (walk.pde_index as usize) >= root.bytes / 8 {
++            return None;
++        }
++        Some(u64::from_le(unsafe {
++            ptr::read_volatile(root.cpu.cast::<u64>().add(walk.pde_index as usize))
++        }))
++    }
++
++    fn maxwell_has_big_page_pde(&self, va: u64) -> bool {
++        self.maxwell_read_pde(va)
++            .is_some_and(mmu_v1::pde_has_big_page_table)
++    }
++
++    fn map_page_4k_peer(
++        &mut self,
++        va: u64,
++        peer_id: u8,
++        phys: u64,
++        prot: Protection,
++        cached: bool,
++        kind: u64,
++    ) -> bool {
++        if !self.maxwell_dma.is_null() {
++            if self.maxwell_has_big_page_pde(va) {
++                return false;
++            }
++            let Some(word) = mmu_v1::make_peer_pte_4k_checked(peer_id, phys, prot, cached, kind)
++            else {
++                return false;
++            };
++            return self.write_maxwell_4k(va, word);
++        }
++        self.write_pte_4k(
++            va,
++            mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind),
++        )
++    }
++
++    #[allow(dead_code)]
++    fn map_page_4k_peer_window(
++        &mut self,
++        va: u64,
++        bus_addr: u64,
++        prot: Protection,
++        cached: bool,
++        kind: u64,
++    ) -> bool {
++        if !self.maxwell_dma.is_null() {
++            if self.maxwell_has_big_page_pde(va) {
++                return false;
++            }
++            let Some(word) = mmu_v1::make_peer_window_pte_4k_checked(bus_addr, prot, cached, kind)
++            else {
++                return false;
++            };
++            return self.write_maxwell_4k(va, word);
++        }
++        if (bus_addr & (PAGE_4K - 1)) != 0 {
++            return false;
++        }
++        self.write_pte_4k(
++            va,
++            mmu_v2::make_pte_4k_kind(bus_addr, false, prot, cached, kind),
++        )
++    }
++
++    /// Reads the live 4 KiB PTE leaf for `va`, explicitly rejecting 64 KiB / 128 KiB
++    /// Maxwell big-page tables and 2 MiB Volta huge-page leaves (`LESSONS.md:14`, `P3-AC3`).
++    #[allow(dead_code)]
++    fn read_pte_4k(&self, va: u64) -> Result<u64, mmu_v1::PteCasResult> {
++        use mmu_v1::PteCasResult;
++        if !self.active {
++            return Err(PteCasResult::NotActive);
++        }
++        if (va & (PAGE_4K - 1)) != 0 {
++            return Err(PteCasResult::Unmapped);
++        }
++        if !self.maxwell_dma.is_null() {
++            let Ok(walk) = gm107::walk_va(va, 17) else {
++                return Err(PteCasResult::Unmapped);
++            };
++            let Some(pde) = self.maxwell_read_pde(va) else {
++                return Err(PteCasResult::Unmapped);
++            };
++            if mmu_v1::pde_has_big_page_table(pde) {
++                return Err(PteCasResult::BigPageRejected);
++            }
++            if !mmu_v1::pde_has_small_page_table(pde) {
++                return Err(PteCasResult::Unmapped);
++            }
++            let Some(child) = self.find_child(0, walk.pde_index as u16) else {
++                return Err(PteCasResult::Unmapped);
++            };
++            let leaf = self.pages.as_slice()[child];
++            if leaf.cpu.is_null() || (walk.small_pte_index as usize) >= leaf.bytes / 8 {
++                return Err(PteCasResult::Unmapped);
++            }
++            let word = u64::from_le(unsafe {
++                ptr::read_volatile(leaf.cpu.cast::<u64>().add(walk.small_pte_index as usize))
++            });
++            return Ok(word);
++        }
++        let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
++        let Some(p2) = self.find_child(0, i3) else {
++            return Err(PteCasResult::Unmapped);
++        };
++        let Some(p1) = self.find_child(p2, i2) else {
++            return Err(PteCasResult::Unmapped);
++        };
++        let Some(p0) = self.find_child(p1, i1) else {
++            return Err(PteCasResult::Unmapped);
++        };
++        if let Some(pt) = self.find_child(p0, i0) {
++            let leaf = self.pages.as_slice()[pt];
++            if leaf.cpu.is_null() || usize::from(ip) >= leaf.bytes / 8 {
++                return Err(PteCasResult::Unmapped);
++            }
++            let word = u64::from_le(unsafe {
++                ptr::read_volatile(leaf.cpu.cast::<u64>().add(usize::from(ip)))
++            });
++            return Ok(word);
++        }
++        let p0_page = self.pages.as_slice()[p0];
++        if !p0_page.cpu.is_null() && usize::from(i0) * 2 < p0_page.bytes / 8 {
++            let low = u64::from_le(unsafe {
++                ptr::read_volatile(p0_page.cpu.cast::<u64>().add(usize::from(i0) * 2))
++            });
++            if (low & mmu_v2::PTE_VALID_TRUE) != 0 {
++                return Err(PteCasResult::BigPageRejected);
++            }
++        }
++        Err(PteCasResult::Unmapped)
++    }
++
++    /// CAS-guarded 4 KiB leaf replace/restore (`P3-AC3`): writes `new_pte` strictly iff
++    /// the live 4 KiB leaf equals `expected_pte` and no big/huge page occupies the slot.
++    #[allow(dead_code)]
++    fn cas_replace_pte_4k(
++        &self,
++        va: u64,
++        expected_pte: u64,
++        new_pte: u64,
++    ) -> mmu_v1::PteCasResult {
++        use mmu_v1::PteCasResult;
++        let observed = match self.read_pte_4k(va) {
++            Ok(word) => word,
++            Err(err) => return err,
++        };
++        if observed != expected_pte {
++            return PteCasResult::PteChanged { observed };
++        }
++        if !self.maxwell_dma.is_null() {
++            let Ok(walk) = gm107::walk_va(va, 17) else {
++                return PteCasResult::Unmapped;
++            };
++            let Some(child) = self.find_child(0, walk.pde_index as u16) else {
++                return PteCasResult::Unmapped;
++            };
++            let leaf = self.pages.as_slice()[child];
++            return if unsafe {
++                nv_rs_uvm_maxwell_write(leaf.cpu, leaf.bytes, walk.small_pte_index, new_pte)
++            } {
++                PteCasResult::Restored
++            } else {
++                PteCasResult::WriteFailed
++            };
++        }
++        let (i3, i2, i1, i0, ip) = mmu_v2::va_indices_4k(va);
++        let Some(p2) = self.find_child(0, i3) else {
++            return PteCasResult::Unmapped;
++        };
++        let Some(p1) = self.find_child(p2, i2) else {
++            return PteCasResult::Unmapped;
++        };
++        let Some(p0) = self.find_child(p1, i1) else {
++            return PteCasResult::Unmapped;
++        };
++        let Some(pt) = self.find_child(p0, i0) else {
++            return PteCasResult::Unmapped;
++        };
++        let pt_cpu = self.pages.as_slice()[pt].cpu;
++        unsafe { nv_rs_uvm_write64(pt_cpu, u32::from(ip) * 8, new_pte) };
++        PteCasResult::Restored
++    }
++
+     fn map_page_4k_kind(
+         &mut self,
+         va: u64,
+diff --git a/src/nvidia/src/uvm/m10_peer_routes.rs b/src/nvidia/src/uvm/m10_peer_routes.rs
+new file mode 100644
+index 0000000..979cf0d
+--- /dev/null
++++ b/src/nvidia/src/uvm/m10_peer_routes.rs
+@@ -0,0 +1,1670 @@
++//! Phase 3 Tesla M10 (`GM107` MMU v1 + PEX8747) P2P BAR1 / Multicast 4 KiB PTE route
++//! lifecycle engine, crash-journal CAS recovery, fd-bound route lease, remote CPU
++//! mailbox fast-fail acknowledgments, and Phase 2 PCIe AER/wedge fence coupling.
++//!
++//! Grounded in `m10dis` (`580.178.04-qwen38-pte-{lifecycle-cleanup,reap-dead,
++//! rtx-peer-multiroute,rtx-peer-pte-capacity}.patch`, `resident_cpu_mailbox_abi.cuh`,
++//! `qwen38_route_journal.h`, `test_qwen38_daemon_peer_recovery.py`) and GM107 MMU v1
++//! hardware limits (`mmu_v1.rs`).
++//!
++//! Designed with caller-owned slice views (`PeerRouteTableView`) and small `Copy`
++//! descriptors (`<= 64` bytes) so `#![no_std]` kernel builds emit zero large
++//! struct moves, zero GOT relocations, and conservative `< 1024 B` stack frames.
++
++use super::mmu_v1::{self, PteCasResult};
++use super::va_space::Protection;
++
++/// Capacity of the global 4 KiB PTE remap route table (`m10dis`: 512 slots;
++/// covers 141-slot mode 1 and 360-slot mode 10 `N=4`).
++pub const MAX_PTE_ROUTE_RECORDS: usize = 512;
++
++/// Capacity of the BAR1 owner retention table (`m10dis`: 64 slots; covers 54-slot
++/// mode 10 `N=4`).
++pub const MAX_BAR1_OWNER_RECORDS: usize = 64;
++
++/// `Q38CpuMailboxSlot` ABI constants (`resident_cpu_mailbox_abi.cuh`).
++pub const Q38_CPU_MAILBOX_WORKERS: usize = 24;
++pub const Q38_CPU_MAILBOX_HIDDEN: usize = 2560;
++pub const Q38_CPU_MAILBOX_SLOT_STRIDE: usize = 16384;
++pub const Q38_CPU_MAILBOX_SLOT_BYTES: usize = 16 + Q38_CPU_MAILBOX_HIDDEN * 4 + 4;
++pub const Q38_CPU_MAILBOX_FLAG_RTX_BAR1_RETURN: u32 = 1;
++
++/// Pipelined batched MoE slot geometry (`resident_cpu_mailbox_abi.cuh`).
++pub const Q38_BATCH_MAX_ROWS: u32 = 64;
++pub const Q38_BATCH_PIPE_SLOTS: u32 = 2;
++pub const Q38_BATCH_PIPE_ROWS: u32 = Q38_BATCH_MAX_ROWS / Q38_BATCH_PIPE_SLOTS;
++
++/// Sticky coordinator error codes (`m10dis` worker/reducer/fence contract).
++pub const STICKY_ERR_WORKER_FAST_FAIL: u32 = 4;
++pub const STICKY_ERR_REDUCER_MISMATCH_MODE8_9: u32 = 11;
++pub const STICKY_ERR_REDUCER_MISMATCH_MODE10: u32 = 12;
++pub const STICKY_ERR_DIE_FENCED: u32 = 13;
++
++/// Observed lifecycle state of an RM/UVM VA space (`P3-AC1`, `P3-AC2`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(u8)]
++pub enum VaSpaceState {
++    Init = 0,
++    Live = 1,
++    Dead = 2,
++}
++
++/// Target backing class of a 4 KiB peer route (`mmu_v1` checked builders).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum RouteTarget {
++    /// `NV_MMU_PTE_APERTURE_PEER_MEMORY`: 3-bit `peer_id` (`0..=7`), `< 128 GiB`.
++    PeerVram { peer_id: u8, phys_offset: u64 },
++    /// `NV_MMU_PTE_APERTURE_SYS_COHERENT`: `< 1 TiB` BAR1 peer window or PEX8747 multicast.
++    PeerWindow { bus_addr: u64 },
++}
++
++/// Single 4 KiB PTE route record (`72` bytes exact, `Copy`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PteRouteSlot {
++    pub record_id: u64,
++    pub session_id: u64,
++    pub owner_va_space_id: u64,
++    pub va: u64,
++    pub original_pte: u64,
++    pub temporary_pte: u64,
++    pub destination_phys: u64,
++    pub owner_gpu_id: u32,
++    pub target_gpu_id: u32,
++    pub in_use: bool,
++    pub is_peer_window: bool,
++    pub peer_id: u8,
++    pub reserved: [u8; 5],
++}
++
++impl PteRouteSlot {
++    pub const EMPTY: Self = Self {
++        record_id: 0,
++        session_id: 0,
++        owner_va_space_id: 0,
++        va: 0,
++        original_pte: 0,
++        temporary_pte: 0,
++        destination_phys: 0,
++        owner_gpu_id: 0,
++        target_gpu_id: 0,
++        in_use: false,
++        is_peer_window: false,
++        peer_id: 0,
++        reserved: [0; 5],
++    };
++}
++
++/// Retained BAR1 aperture owner record (`40` bytes, `Copy`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Bar1OwnerSlot {
++    pub owner_id: u64,
++    pub session_id: u64,
++    pub owner_va_space_id: u64,
++    pub bar1_offset: u64,
++    pub target_gpu_id: u32,
++    pub ref_count: u16,
++    pub in_use: bool,
++    pub reserved: u8,
++}
++
++impl Bar1OwnerSlot {
++    pub const EMPTY: Self = Self {
++        owner_id: 0,
++        session_id: 0,
++        owner_va_space_id: 0,
++        bar1_offset: 0,
++        target_gpu_id: 0,
++        ref_count: 0,
++        in_use: false,
++        reserved: 0,
++    };
++}
++
++/// Registration request for a 4 KiB guarded PTE remap.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct RouteInstallSpec {
++    pub session_id: u64,
++    pub owner_gpu_id: u32,
++    pub owner_va_space_id: u64,
++    pub target_gpu_id: u32,
++    pub va: u64,
++    pub original_pte: u64,
++    pub target: RouteTarget,
++    pub prot: Protection,
++    pub kind: u64,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum RouteError {
++    InvalidTargetBounds,
++    UnalignedVa,
++    VaOutOfRange,
++    BigPageRejected,
++    PteMismatch { observed: u64 },
++    LeafWriteFailed,
++    RouteTableFull,
++    Bar1OwnerTableFull,
++    VaSpaceNotDead,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct ReclaimSummary {
++    pub pte_slots_reclaimed: u32,
++    pub bar1_owners_reclaimed: u32,
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct RouteListSummary {
++    pub checked: u32,
++    pub active: u32,
++    pub va_space_live: u32,
++    pub va_space_dead: u32,
++}
++
++/// Daemon / kernel peer-client registration state (`test_qwen38_daemon_peer_recovery.py`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PeerClientState {
++    None,
++    Registered,
++    RecoveryFailed,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum LastPeerOutcome {
++    None,
++    Recovered,
++    Unregistered,
++}
++
++/// Error codes matching `m10dis` daemon control protocol (`P3-AC3`, `P3-AC4`, `P3-AC8`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum ControlError {
++    PeerClientAlreadyRegistered,
++    PeerClientNotRegistered,
++    PeerClientRegistered,
++    PeerClientNotClosed,
++    PeerClientStillRunning,
++    ClientsNotQuiesced,
++    WorkersNotParked,
++    RouteRestoreFailed { pte_failed: u32 },
++    FencedDieDmaStillDraining { gpu_id: u32 },
++}
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct RecoveryReport {
++    pub restored: u32,
++    pub already_original: u32,
++    pub va_space_gone: u32,
++    pub pte_changed_skipped: u32,
++    pub mmio_skipped_fenced: u32,
++    pub pte_failed: u32,
++    pub bar1_owners_released: u32,
++}
++
++/// Per-die Phase 2 PCIe AER / single-die wedge fence snapshot (`P3-AC8`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct DieFenceSnapshot {
++    pub gpu_id: u32,
++    pub die_fenced: bool,
++    pub bme_cleared: bool,
++    pub trpnd_drained: bool,
++}
++
++/// Fd/session-bound peer client lease (`P3-AC3`, `P3-AC4`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct PeerClientTracker {
++    pub state: PeerClientState,
++    pub last_outcome: LastPeerOutcome,
++    pub active_session_id: u64,
++    pub client_pid: u32,
++    pub journal_closed: bool,
++    pub workers_parked: bool,
++    pub cpu_mailbox_loaded: bool,
++    pub requester_dma_mapped: bool,
++    /// Saved per-worker row-gather bounds (`ple_reserved[1..2]`, `INTERFACE.md:139`).
++    pub saved_ple_reserved: [u32; 2],
++    pub live_ple_reserved: [u32; 2],
++}
++
++impl PeerClientTracker {
++    pub const fn new(saved_ple_reserved: [u32; 2]) -> Self {
++        Self {
++            state: PeerClientState::None,
++            last_outcome: LastPeerOutcome::None,
++            active_session_id: 0,
++            client_pid: 0,
++            journal_closed: false,
++            workers_parked: false,
++            cpu_mailbox_loaded: false,
++            requester_dma_mapped: false,
++            saved_ple_reserved,
++            live_ple_reserved: saved_ple_reserved,
++        }
++    }
++
++    pub fn register_client(
++        &mut self,
++        session_id: u64,
++        pid: u32,
++        mutated_ple_reserved: [u32; 2],
++    ) -> Result<(), ControlError> {
++        if self.state != PeerClientState::None {
++            return Err(ControlError::PeerClientAlreadyRegistered);
++        }
++        self.state = PeerClientState::Registered;
++        self.active_session_id = session_id;
++        self.client_pid = pid;
++        self.journal_closed = false;
++        self.workers_parked = false;
++        self.cpu_mailbox_loaded = true;
++        self.requester_dma_mapped = true;
++        self.live_ple_reserved = mutated_ple_reserved;
++        Ok(())
++    }
++
++    pub fn mark_journal_closed(&mut self, session_id: u64) -> Result<(), ControlError> {
++        if self.state == PeerClientState::None || self.active_session_id != session_id {
++            return Err(ControlError::PeerClientNotRegistered);
++        }
++        self.journal_closed = true;
++        Ok(())
++    }
++
++    pub fn unregister_client(&mut self, session_id: u64) -> Result<(), ControlError> {
++        if self.state == PeerClientState::None || self.active_session_id != session_id {
++            return Err(ControlError::PeerClientNotRegistered);
++        }
++        if !self.journal_closed {
++            return Err(ControlError::PeerClientNotClosed);
++        }
++        self.state = PeerClientState::None;
++        self.last_outcome = LastPeerOutcome::Unregistered;
++        self.active_session_id = 0;
++        self.client_pid = 0;
++        self.cpu_mailbox_loaded = false;
++        self.requester_dma_mapped = false;
++        self.live_ple_reserved = self.saved_ple_reserved;
++        Ok(())
++    }
++
++    /// Daemon `STOP` guard (`test_qwen38_daemon_peer_recovery.py:54,70,90`):
++    /// refuses `STOP` while a peer client is `Registered` or `RecoveryFailed`.
++    pub fn check_stop_allowed(&self) -> Result<(), ControlError> {
++        if self.state != PeerClientState::None {
++            return Err(ControlError::PeerClientRegistered);
++        }
++        Ok(())
++    }
++}
++
++/// Zero-copy `#![no_std]` view over caller-provided PTE route and BAR1 owner slices.
++pub struct PeerRouteTableView<'a> {
++    pub routes: &'a mut [PteRouteSlot],
++    pub bar1_owners: &'a mut [Bar1OwnerSlot],
++    pub next_record_id: u64,
++    pub next_owner_id: u64,
++}
++
++impl<'a> PeerRouteTableView<'a> {
++    pub fn new(routes: &'a mut [PteRouteSlot], bar1_owners: &'a mut [Bar1OwnerSlot]) -> Self {
++        for slot in routes.iter_mut() {
++            *slot = PteRouteSlot::EMPTY;
++        }
++        for owner in bar1_owners.iter_mut() {
++            *owner = Bar1OwnerSlot::EMPTY;
++        }
++        Self {
++            routes,
++            bar1_owners,
++            next_record_id: 1,
++            next_owner_id: 1,
++        }
++    }
++
++    pub fn active_route_count(&self) -> usize {
++        self.routes.iter().filter(|r| r.in_use).count()
++    }
++
++    pub fn active_bar1_owner_count(&self) -> usize {
++        self.bar1_owners.iter().filter(|o| o.in_use).count()
++    }
++
++    /// Retains or increments a BAR1 owner slot for `(session_id, owner_va_space_id, target_gpu_id, bar1_offset)`.
++    pub fn retain_bar1_owner(
++        &mut self,
++        session_id: u64,
++        owner_va_space_id: u64,
++        target_gpu_id: u32,
++        bar1_offset: u64,
++    ) -> Result<u64, RouteError> {
++        for slot in self.bar1_owners.iter_mut() {
++            if slot.in_use
++                && slot.session_id == session_id
++                && slot.owner_va_space_id == owner_va_space_id
++                && slot.target_gpu_id == target_gpu_id
++                && slot.bar1_offset == bar1_offset
++            {
++                slot.ref_count = slot.ref_count.saturating_add(1);
++                return Ok(slot.owner_id);
++            }
++        }
++        for slot in self.bar1_owners.iter_mut() {
++            if !slot.in_use {
++                let id = self.next_owner_id;
++                self.next_owner_id = self.next_owner_id.wrapping_add(1);
++                *slot = Bar1OwnerSlot {
++                    owner_id: id,
++                    session_id,
++                    owner_va_space_id,
++                    bar1_offset,
++                    target_gpu_id,
++                    ref_count: 1,
++                    in_use: true,
++                    reserved: 0,
++                };
++                return Ok(id);
++            }
++        }
++        Err(RouteError::Bar1OwnerTableFull)
++    }
++
++    /// Encodes and installs a checked Maxwell MMU v1 4 KiB peer route (`PeerVram` or `< 1 TiB`
++    /// `PeerWindow`) via CAS leaf callback `cas_install_4k(owner_gpu_id, owner_va_space_id, va, expected, new_pte)`.
++    pub fn install_route_4k<F>(
++        &mut self,
++        spec: &RouteInstallSpec,
++        mut cas_install_4k: F,
++    ) -> Result<u64, RouteError>
++    where
++        F: FnMut(u32, u64, u64, u64, u64) -> PteCasResult,
++    {
++        if (spec.va & (mmu_v1::PAGE_4K - 1)) != 0 {
++            return Err(RouteError::UnalignedVa);
++        }
++        if spec.va >= mmu_v1::SYS_ADDR_LIMIT {
++            return Err(RouteError::VaOutOfRange);
++        }
++        let prot = match spec.prot {
++            Protection::ReadWriteAtomic => Protection::ReadWrite,
++            other => other,
++        };
++        let (temporary_pte, dest_phys, is_window, peer_id) = match spec.target {
++            RouteTarget::PeerVram {
++                peer_id,
++                phys_offset,
++            } => {
++                let Some(pte) =
++                    mmu_v1::make_peer_pte_4k_checked(peer_id, phys_offset, prot, false, spec.kind)
++                else {
++                    return Err(RouteError::InvalidTargetBounds);
++                };
++                (pte, phys_offset, false, peer_id)
++            }
++            RouteTarget::PeerWindow { bus_addr } => {
++                let Some(pte) =
++                    mmu_v1::make_peer_window_pte_4k_checked(bus_addr, prot, false, spec.kind)
++                else {
++                    return Err(RouteError::InvalidTargetBounds);
++                };
++                (pte, bus_addr, true, 0)
++            }
++        };
++
++        let Some(free_idx) = self.routes.iter().position(|s| !s.in_use) else {
++            return Err(RouteError::RouteTableFull);
++        };
++
++        match cas_install_4k(
++            spec.owner_gpu_id,
++            spec.owner_va_space_id,
++            spec.va,
++            spec.original_pte,
++            temporary_pte,
++        ) {
++            PteCasResult::Restored => {}
++            PteCasResult::BigPageRejected => return Err(RouteError::BigPageRejected),
++            PteCasResult::PteChanged { observed } => {
++                return Err(RouteError::PteMismatch { observed });
++            }
++            PteCasResult::NotActive | PteCasResult::Unmapped | PteCasResult::WriteFailed => {
++                return Err(RouteError::LeafWriteFailed);
++            }
++        }
++
++        let id = self.next_record_id;
++        self.next_record_id = self.next_record_id.wrapping_add(1);
++        self.routes[free_idx] = PteRouteSlot {
++            record_id: id,
++            session_id: spec.session_id,
++            owner_va_space_id: spec.owner_va_space_id,
++            va: spec.va,
++            original_pte: spec.original_pte,
++            temporary_pte,
++            destination_phys: dest_phys,
++            owner_gpu_id: spec.owner_gpu_id,
++            target_gpu_id: spec.target_gpu_id,
++            in_use: true,
++            is_peer_window: is_window,
++            peer_id,
++            reserved: [0; 5],
++        };
++        Ok(id)
++    }
++
++    /// `P3-AC1`: Post-retirement VA-space teardown hook.
++    /// Runs strictly after page-table + RM VA-space retirement (`VaSpaceState::Dead`),
++    /// rejecting `Init` and `Live`. Reclaims all owned PTE route records and BAR1 owners.
++    pub fn on_va_space_dead(
++        &mut self,
++        va_space_id: u64,
++        observed_state: VaSpaceState,
++    ) -> Result<ReclaimSummary, RouteError> {
++        if observed_state != VaSpaceState::Dead {
++            return Err(RouteError::VaSpaceNotDead);
++        }
++        let mut summary = ReclaimSummary::default();
++        for slot in self.routes.iter_mut() {
++            if slot.in_use && slot.owner_va_space_id == va_space_id {
++                *slot = PteRouteSlot::EMPTY;
++                summary.pte_slots_reclaimed += 1;
++            }
++        }
++        for owner in self.bar1_owners.iter_mut() {
++            if owner.in_use && owner.owner_va_space_id == va_space_id {
++                *owner = Bar1OwnerSlot::EMPTY;
++                summary.bar1_owners_reclaimed += 1;
++            }
++        }
++        Ok(summary)
++    }
++
++    /// `P3-AC2`: Untrusted-input `REAP_DEAD` sweep.
++    /// Ignores all caller-supplied addresses/IDs and reclaims **only** records whose
++    /// `va_space` state is `VaSpaceState::Dead` (never touching `Live` worker VA spaces
++    /// even if a live leaf currently reads `0x0`).
++    pub fn reap_dead<F>(
++        &mut self,
++        _untrusted_caller_va: u64,
++        _untrusted_caller_record_id: u64,
++        va_state_of: F,
++    ) -> ReclaimSummary
++    where
++        F: Fn(u64) -> VaSpaceState,
++    {
++        let mut summary = ReclaimSummary::default();
++        for slot in self.routes.iter_mut() {
++            if slot.in_use && va_state_of(slot.owner_va_space_id) == VaSpaceState::Dead {
++                *slot = PteRouteSlot::EMPTY;
++                summary.pte_slots_reclaimed += 1;
++            }
++        }
++        for owner in self.bar1_owners.iter_mut() {
++            if owner.in_use && va_state_of(owner.owner_va_space_id) == VaSpaceState::Dead {
++                *owner = Bar1OwnerSlot::EMPTY;
++                summary.bar1_owners_reclaimed += 1;
++            }
++        }
++        summary
++    }
++
++    /// `P3-AC4`: Diagnostic scan matching `LIST_ROUTE_RECORDS` (`test_qwen38_daemon_peer_recovery.py:87`).
++    pub fn list_route_records<F>(&self, max_id: u64, va_state_of: F) -> RouteListSummary
++    where
++        F: Fn(u64) -> VaSpaceState,
++    {
++        let mut out = RouteListSummary::default();
++        for slot in self.routes.iter() {
++            if max_id != 0 && slot.in_use && slot.record_id > max_id {
++                continue;
++            }
++            out.checked += 1;
++            if slot.in_use {
++                out.active += 1;
++                match va_state_of(slot.owner_va_space_id) {
++                    VaSpaceState::Live => out.va_space_live += 1,
++                    VaSpaceState::Dead => out.va_space_dead += 1,
++                    VaSpaceState::Init => {}
++                }
++            }
++        }
++        out
++    }
++
++    fn release_session_bar1_owners(&mut self, session_id: u64) -> u32 {
++        let mut released = 0u32;
++        for owner in self.bar1_owners.iter_mut() {
++            if owner.in_use && owner.session_id == session_id {
++                *owner = Bar1OwnerSlot::EMPTY;
++                released += 1;
++            }
++        }
++        released
++    }
++
++    /// Core newest-first CAS-guarded route replay shared by `recover_peer_client` (`P3-AC3`),
++    /// `close_session_lease` (`P3-AC4`), and `P3-AC8` fence-coupled recovery.
++    fn replay_session_routes_newest_first<F>(
++        &mut self,
++        session_id: u64,
++        fences: &[DieFenceSnapshot],
++        mut cas_restore_4k: F,
++    ) -> Result<RecoveryReport, ControlError>
++    where
++        F: FnMut(u32, u64, u64, u64, u64) -> PteCasResult,
++    {
++        let mut report = RecoveryReport::default();
++
++        // Collect next highest `record_id` iteratively in O(N^2) over <= 512 slots with
++        // zero heap allocation and < 128 B stack footprint.
++        loop {
++            let mut best_idx: Option<usize> = None;
++            let mut best_id: u64 = 0;
++            for (idx, slot) in self.routes.iter().enumerate() {
++                if slot.in_use
++                    && slot.session_id == session_id
++                    && (best_idx.is_none() || slot.record_id > best_id)
++                {
++                    best_idx = Some(idx);
++                    best_id = slot.record_id;
++                }
++            }
++            let Some(idx) = best_idx else {
++                break;
++            };
++            let slot = self.routes[idx];
++
++            // `P3-AC8`: Check if the GPU owning this MMU page table is itself PCIe-fenced.
++            if let Some(fence) = fences
++                .iter()
++                .find(|f| f.gpu_id == slot.owner_gpu_id && f.die_fenced)
++            {
++                if !fence.bme_cleared || !fence.trpnd_drained {
++                    return Err(ControlError::FencedDieDmaStillDraining {
++                        gpu_id: fence.gpu_id,
++                    });
++                }
++                // Fenced die has BME==0 && TRPND==0: skip MMIO/table touch on the dead die
++                // and reclaim the software route slot cleanly.
++                self.routes[idx] = PteRouteSlot::EMPTY;
++                report.mmio_skipped_fenced += 1;
++                continue;
++            }
++
++            // Healthy die (including surviving dies 1..3 whose route targeted a fenced die's BAR1):
++            // perform 4 KiB-only CAS restore (`expected = temporary_pte`, `new = original_pte`).
++            match cas_restore_4k(
++                slot.owner_gpu_id,
++                slot.owner_va_space_id,
++                slot.va,
++                slot.temporary_pte,
++                slot.original_pte,
++            ) {
++                PteCasResult::Restored => {
++                    self.routes[idx] = PteRouteSlot::EMPTY;
++                    report.restored += 1;
++                }
++                PteCasResult::NotActive => {
++                    self.routes[idx] = PteRouteSlot::EMPTY;
++                    report.va_space_gone += 1;
++                }
++                PteCasResult::PteChanged { observed } if observed == slot.original_pte => {
++                    self.routes[idx] = PteRouteSlot::EMPTY;
++                    report.already_original += 1;
++                }
++                PteCasResult::PteChanged { .. } | PteCasResult::Unmapped => {
++                    // CAS guard prevented overwriting a modified/unmapped PTE (`P3-AC3`).
++                    self.routes[idx] = PteRouteSlot::EMPTY;
++                    report.pte_changed_skipped += 1;
++                }
++                PteCasResult::BigPageRejected | PteCasResult::WriteFailed => {
++                    // Keep failed route record active (`in_use = true`) and latch failure!
++                    // Temporarily zero `session_id`? No — advance cursor by upper-bounding `best_id`.
++                    report.pte_failed += 1;
++                    return self.finish_replay_after_failure(
++                        session_id,
++                        best_id,
++                        fences,
++                        report,
++                        &mut cas_restore_4k,
++                    );
++                }
++            }
++        }
++
++        if report.pte_failed == 0 {
++            report.bar1_owners_released = self.release_session_bar1_owners(session_id);
++        }
++        Ok(report)
++    }
++
++    fn finish_replay_after_failure<F>(
++        &mut self,
++        session_id: u64,
++        failed_ceiling_id: u64,
++        fences: &[DieFenceSnapshot],
++        mut report: RecoveryReport,
++        cas_restore_4k: &mut F,
++    ) -> Result<RecoveryReport, ControlError>
++    where
++        F: FnMut(u32, u64, u64, u64, u64) -> PteCasResult,
++    {
++        let mut ceiling = failed_ceiling_id;
++        loop {
++            let mut best_idx: Option<usize> = None;
++            let mut best_id: u64 = 0;
++            for (idx, slot) in self.routes.iter().enumerate() {
++                if slot.in_use
++                    && slot.session_id == session_id
++                    && slot.record_id < ceiling
++                    && (best_idx.is_none() || slot.record_id > best_id)
++                {
++                    best_idx = Some(idx);
++                    best_id = slot.record_id;
++                }
++            }
++            let Some(idx) = best_idx else {
++                break;
++            };
++            ceiling = best_id;
++            let slot = self.routes[idx];
++
++            if let Some(fence) = fences
++                .iter()
++                .find(|f| f.gpu_id == slot.owner_gpu_id && f.die_fenced)
++            {
++                if !fence.bme_cleared || !fence.trpnd_drained {
++                    return Err(ControlError::FencedDieDmaStillDraining {
++                        gpu_id: fence.gpu_id,
++                    });
++                }
++                self.routes[idx] = PteRouteSlot::EMPTY;
++                report.mmio_skipped_fenced += 1;
++                continue;
++            }
++
++            match cas_restore_4k(
++                slot.owner_gpu_id,
++                slot.owner_va_space_id,
++                slot.va,
++                slot.temporary_pte,
++                slot.original_pte,
++            ) {
++                PteCasResult::Restored => {
++                    self.routes[idx] = PteRouteSlot::EMPTY;
++                    report.restored += 1;
++                }
++                PteCasResult::NotActive => {
++                    self.routes[idx] = PteRouteSlot::EMPTY;
++                    report.va_space_gone += 1;
++                }
++                PteCasResult::PteChanged { observed } if observed == slot.original_pte => {
++                    self.routes[idx] = PteRouteSlot::EMPTY;
++                    report.already_original += 1;
++                }
++                PteCasResult::PteChanged { .. } | PteCasResult::Unmapped => {
++                    self.routes[idx] = PteRouteSlot::EMPTY;
++                    report.pte_changed_skipped += 1;
++                }
++                PteCasResult::BigPageRejected | PteCasResult::WriteFailed => {
++                    report.pte_failed += 1;
++                }
++            }
++        }
++        Ok(report)
++    }
++
++    /// `P3-AC3` & `P3-AC8`: Surviving-peer crash recovery (`RECOVER_PEER_CLIENT`).
++    /// 1. Refuses if `!clients_quiesced` or `client_pid_alive`.
++    /// 2. Parks resident workers via `park_workers()` **before** restoring any PTE.
++    /// 3. Replays routes **newest-first** with 4 KiB CAS guard and Phase 2 fence awareness.
++    /// 4. Unmaps requester DMA, releases BAR1 owners, unloads CPU mailbox, and restores
++    ///    `ple_reserved[1..2]` **iff `pte_failed == 0`**; otherwise latches `RecoveryFailed`.
++    pub fn recover_peer_client<P, F>(
++        &mut self,
++        tracker: &mut PeerClientTracker,
++        clients_quiesced: bool,
++        client_pid_alive: bool,
++        fences: &[DieFenceSnapshot],
++        mut park_workers: P,
++        cas_restore_4k: F,
++    ) -> Result<RecoveryReport, ControlError>
++    where
++        P: FnMut() -> bool,
++        F: FnMut(u32, u64, u64, u64, u64) -> PteCasResult,
++    {
++        if tracker.state == PeerClientState::None {
++            return Err(ControlError::PeerClientNotRegistered);
++        }
++        if !clients_quiesced {
++            return Err(ControlError::ClientsNotQuiesced);
++        }
++        if client_pid_alive {
++            return Err(ControlError::PeerClientStillRunning);
++        }
++        if !park_workers() {
++            return Err(ControlError::WorkersNotParked);
++        }
++        tracker.workers_parked = true;
++
++        let report = self.replay_session_routes_newest_first(
++            tracker.active_session_id,
++            fences,
++            cas_restore_4k,
++        )?;
++        if report.pte_failed != 0 {
++            tracker.state = PeerClientState::RecoveryFailed;
++            return Err(ControlError::RouteRestoreFailed {
++                pte_failed: report.pte_failed,
++            });
++        }
++
++        tracker.requester_dma_mapped = false;
++        tracker.cpu_mailbox_loaded = false;
++        tracker.live_ple_reserved = tracker.saved_ple_reserved;
++        tracker.state = PeerClientState::None;
++        tracker.last_outcome = LastPeerOutcome::Recovered;
++        tracker.active_session_id = 0;
++        tracker.client_pid = 0;
++        Ok(report)
++    }
++
++    /// `P3-AC4`: Native kernel fd-close lease teardown (`release` callback of route lease fd).
++    /// Automatically parks dependent workers, restores active 4 KiB PTEs newest-first, and
++    /// releases BAR1 aperture owners before target BAR1/host apertures unmap.
++    pub fn close_session_lease<P, F>(
++        &mut self,
++        tracker: &mut PeerClientTracker,
++        session_id: u64,
++        fences: &[DieFenceSnapshot],
++        mut park_workers: P,
++        cas_restore_4k: F,
++    ) -> Result<RecoveryReport, ControlError>
++    where
++        P: FnMut() -> bool,
++        F: FnMut(u32, u64, u64, u64, u64) -> PteCasResult,
++    {
++        if !park_workers() {
++            return Err(ControlError::WorkersNotParked);
++        }
++        tracker.workers_parked = true;
++        let report = self.replay_session_routes_newest_first(session_id, fences, cas_restore_4k)?;
++        if report.pte_failed != 0 {
++            if tracker.active_session_id == session_id {
++                tracker.state = PeerClientState::RecoveryFailed;
++            }
++            return Err(ControlError::RouteRestoreFailed {
++                pte_failed: report.pte_failed,
++            });
++        }
++        if tracker.active_session_id == session_id && tracker.state != PeerClientState::None {
++            tracker.journal_closed = true;
++            tracker.requester_dma_mapped = false;
++            tracker.cpu_mailbox_loaded = false;
++            tracker.live_ple_reserved = tracker.saved_ple_reserved;
++            tracker.state = PeerClientState::None;
++            tracker.last_outcome = LastPeerOutcome::Recovered;
++            tracker.active_session_id = 0;
++            tracker.client_pid = 0;
++        }
++        Ok(report)
++    }
++}
++
++/// Header-only representation of `Q38CpuMailboxSlot` (`resident_cpu_mailbox_abi.cuh:67`)
++/// plus write-order trace counter proving fence discipline (`P3-AC5`, `P3-AC6`).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct CpuMailboxSlotHeader {
++    pub seq: u32,
++    pub status: u32,
++    pub worker: u32,
++    pub layer: u32,
++    pub status_write_step: u32,
++    pub worker_write_step: u32,
++    pub fence_step: u32,
++    pub seq_write_step: u32,
++}
++
++impl CpuMailboxSlotHeader {
++    /// `P3-AC5`: Fast-fail worker bounds/header error publish to remote `Q38CpuMailboxSlot`.
++    /// Writes `status = 1`, `worker = exit_bits`, system fence, and `seq` **strictly last**
++    /// when `Q38_CPU_MAILBOX_FLAG_RTX_BAR1_RETURN` is active.
++    pub fn worker_publish_error_ack(
++        &mut self,
++        mailbox_flags: u32,
++        seq: u32,
++        layer: u32,
++        exit_bits: u32,
++        step_counter: &mut u32,
++    ) -> bool {
++        if (mailbox_flags & Q38_CPU_MAILBOX_FLAG_RTX_BAR1_RETURN) == 0 || exit_bits == 0 {
++            return false;
++        }
++        *step_counter = step_counter.wrapping_add(1);
++        self.status = 1;
++        self.status_write_step = *step_counter;
++
++        *step_counter = step_counter.wrapping_add(1);
++        self.worker = exit_bits;
++        self.worker_write_step = *step_counter;
++        self.layer = layer;
++
++        // Represents `__threadfence_system()` / `Ordering::Release` before publishing `seq`.
++        *step_counter = step_counter.wrapping_add(1);
++        self.fence_step = *step_counter;
++
++        *step_counter = step_counter.wrapping_add(1);
++        self.seq = seq;
++        self.seq_write_step = *step_counter;
++        true
++    }
++}
++
++/// Host-side return control block paired with direct/remapped `Q38CpuMailboxSlot` (`P3-AC6`).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct HostWorkerControl {
++    pub ready_seq: u32,
++    pub status: u32,
++    pub exit_reason: u32,
++    pub clear_step: u32,
++    pub ready_publish_step: u32,
++}
++
++/// `P3-AC6`: Dual-slot `status`/`exit_reason` reset before publishing `ready` on `WAKE_WORKERS`.
++/// Zeroes `status` and `exit_reason` (`worker`) in **both** host return memory and the
++/// direct/remapped `Q38CpuMailboxSlot` strictly before publishing `ready_seq`.
++pub fn wake_workers_dual_clear(
++    host: &mut HostWorkerControl,
++    remote_slot: &mut CpuMailboxSlotHeader,
++    next_ready_seq: u32,
++    step_counter: &mut u32,
++) {
++    *step_counter = step_counter.wrapping_add(1);
++    host.status = 0;
++    host.exit_reason = 0;
++    host.clear_step = *step_counter;
++
++    *step_counter = step_counter.wrapping_add(1);
++    remote_slot.status = 0;
++    remote_slot.worker = 0;
++    remote_slot.status_write_step = *step_counter;
++    remote_slot.worker_write_step = *step_counter;
++
++    *step_counter = step_counter.wrapping_add(1);
++    remote_slot.fence_step = *step_counter;
++
++    *step_counter = step_counter.wrapping_add(1);
++    host.ready_seq = next_ready_seq;
++    host.ready_publish_step = *step_counter;
++}
++
++/// Coordinator poll outcome over remote return slots + Phase 2 die fence snapshots (`P3-AC5`, `P3-AC8`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CoordinatorPollOutcome {
++    Pending,
++    Completed {
++        seq: u32,
++    },
++    FastFailWorkerError {
++        sticky_error: u32,
++        exit_bits: u32,
++    },
++    AbortedDieFenced {
++        sticky_error: u32,
++        fenced_gpu_id: u32,
++    },
++}
++
++/// Polls worker `Q38CpuMailboxSlot` headers while checking participating dies for Phase 2
++/// single-die or card-wide AER fences (`P3-AC5` + `P3-AC8`, zero 2 s timeout).
++pub fn coordinator_poll_step(
++    expected_seq: u32,
++    slots: &[CpuMailboxSlotHeader],
++    fences: &[DieFenceSnapshot],
++) -> CoordinatorPollOutcome {
++    for fence in fences {
++        if fence.die_fenced {
++            return CoordinatorPollOutcome::AbortedDieFenced {
++                sticky_error: STICKY_ERR_DIE_FENCED,
++                fenced_gpu_id: fence.gpu_id,
++            };
++        }
++    }
++    let mut all_done = !slots.is_empty();
++    for slot in slots {
++        if slot.seq == expected_seq {
++            if slot.status != 0 {
++                return CoordinatorPollOutcome::FastFailWorkerError {
++                    sticky_error: STICKY_ERR_WORKER_FAST_FAIL,
++                    exit_bits: slot.worker,
++                };
++            }
++        } else {
++            all_done = false;
++        }
++    }
++    if all_done {
++        CoordinatorPollOutcome::Completed { seq: expected_seq }
++    } else {
++        CoordinatorPollOutcome::Pending
++    }
++}
++
++/// `P3-AC7`: Wrap-safe monotonic sequence consumption (`incoming == last.wrapping_add(1)`).
++#[inline]
++pub const fn worker_should_consume_seq(last_seq: u32, incoming_seq: u32) -> bool {
++    incoming_seq == last_seq.wrapping_add(1)
++}
++
++/// `P3-AC7`: Pipelined mode-9 2-slot index derived strictly from `seq & 1`.
++#[inline]
++pub const fn pipeline_slot_index(seq: u32) -> usize {
++    (seq & 1) as usize
++}
++
++/// `P3-AC7`: Deterministic card-leader credit token `token(seq, rows)` proving slot `seq & 1`
++/// has finished combining all `rows` and is free for reuse by `seq + 2`.
++#[inline]
++pub const fn credit_token(seq: u32, rows: u32) -> u32 {
++    if rows == 0 || rows > Q38_BATCH_PIPE_ROWS {
++        return 0;
++    }
++    (seq.wrapping_mul(0x9e37_79b1) ^ (rows << 24)) | 1
++}
++
++/// `P3-AC7`: Verifies whether pipelined slot `next_seq & 1` may be reused for `next_seq`.
++#[inline]
++pub const fn can_reuse_pipeline_slot(
++    next_seq: u32,
++    observed_credit: u32,
++    prior_slot_rows: u32,
++) -> bool {
++    if prior_slot_rows == 0 || prior_slot_rows > Q38_BATCH_PIPE_ROWS {
++        return false;
++    }
++    if next_seq <= 2 {
++        return true;
++    }
++    let prev_seq = next_seq.wrapping_sub(2);
++    let expected = credit_token(prev_seq, prior_slot_rows);
++    expected != 0 && observed_credit == expected
++}
++
++/// Observed reducer batch header + flag-page sequence (`resident_cpu_mailbox_abi.cuh:43`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct ReducerBatchObservation {
++    pub flag_seq: u32,
++    pub hdr_seq: u32,
++    pub rows: u32,
++    pub layer: u32,
++    pub fmt: u32,
++}
++
++/// `P3-AC7`: Validates reducer flag/header agreement and returns sticky error `11` (mode 8/9)
++/// or `12` (mode 10) on any sequence, row-count, format, or layer mismatch.
++pub const fn validate_reducer_batch_header(
++    worker_mode: u8,
++    expected_seq: u32,
++    expected_rows: u32,
++    expected_layer: u32,
++    observed: &ReducerBatchObservation,
++) -> Result<(), u32> {
++    let sticky = if worker_mode == 10 {
++        STICKY_ERR_REDUCER_MISMATCH_MODE10
++    } else {
++        STICKY_ERR_REDUCER_MISMATCH_MODE8_9
++    };
++    if observed.fmt > 1
++        || expected_rows == 0
++        || expected_rows > Q38_BATCH_MAX_ROWS
++        || observed.flag_seq != expected_seq
++        || observed.hdr_seq != expected_seq
++        || observed.rows != expected_rows
++        || observed.layer != expected_layer
++    {
++        return Err(sticky);
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    extern crate std;
++
++    use super::*;
++    use std::collections::HashMap;
++    use std::vec;
++    use std::vec::Vec;
++
++    struct MockMmuLeaf {
++        pte: u64,
++        is_big_page: bool,
++        fail_writes: bool,
++    }
++
++    struct MockMmuCluster {
++        va_states: HashMap<u64, VaSpaceState>,
++        leaves: HashMap<(u32, u64, u64), MockMmuLeaf>,
++        mmio_touches_by_gpu: HashMap<u32, u32>,
++        restore_order: Vec<u64>,
++    }
++
++    impl MockMmuCluster {
++        fn new() -> Self {
++            Self {
++                va_states: HashMap::new(),
++                leaves: HashMap::new(),
++                mmio_touches_by_gpu: HashMap::new(),
++                restore_order: Vec::new(),
++            }
++        }
++
++        fn set_va_state(&mut self, va_space_id: u64, state: VaSpaceState) {
++            self.va_states.insert(va_space_id, state);
++        }
++
++        fn map_4k(&mut self, gpu_id: u32, va_space_id: u64, va: u64, pte: u64) {
++            self.leaves.insert(
++                (gpu_id, va_space_id, va),
++                MockMmuLeaf {
++                    pte,
++                    is_big_page: false,
++                    fail_writes: false,
++                },
++            );
++        }
++
++        fn cas_op(
++            &mut self,
++            gpu_id: u32,
++            va_space_id: u64,
++            va: u64,
++            expected: u64,
++            new_pte: u64,
++        ) -> PteCasResult {
++            *self.mmio_touches_by_gpu.entry(gpu_id).or_insert(0) += 1;
++            self.restore_order.push(va);
++            match self.va_states.get(&va_space_id).copied() {
++                Some(VaSpaceState::Live) => {}
++                _ => return PteCasResult::NotActive,
++            }
++            let Some(leaf) = self.leaves.get_mut(&(gpu_id, va_space_id, va)) else {
++                return PteCasResult::Unmapped;
++            };
++            if leaf.is_big_page {
++                return PteCasResult::BigPageRejected;
++            }
++            if leaf.pte != expected {
++                return PteCasResult::PteChanged { observed: leaf.pte };
++            }
++            if leaf.fail_writes {
++                return PteCasResult::WriteFailed;
++            }
++            leaf.pte = new_pte;
++            PteCasResult::Restored
++        }
++    }
++
++    #[test]
++    fn p3_ac1_post_retirement_dead_va_cleanup_zero_leaks_across_mode1_and_mode10_loops() {
++        assert_eq!(core::mem::size_of::<PteRouteSlot>(), 72);
++        assert_eq!(Q38_CPU_MAILBOX_SLOT_BYTES, 10260);
++
++        let mut routes = vec![PteRouteSlot::EMPTY; MAX_PTE_ROUTE_RECORDS];
++        let mut owners = vec![Bar1OwnerSlot::EMPTY; MAX_BAR1_OWNER_RECORDS];
++        let mut view = PeerRouteTableView::new(&mut routes, &mut owners);
++        let mut cluster = MockMmuCluster::new();
++
++        // Repeated crash loops: mode 1 (141 PTE slots) and mode 10 N=4 (360 PTE slots + 54 BAR1 owners).
++        for iter in 0..4u64 {
++            let va_id = 100 + iter;
++            cluster.set_va_state(va_id, VaSpaceState::Live);
++            let route_count = if iter % 2 == 0 { 141usize } else { 360usize };
++            let owner_count = if iter % 2 == 0 { 12usize } else { 54usize };
++
++            for o in 0..owner_count {
++                view.retain_bar1_owner(iter + 1, va_id, (o % 4) as u32, (o as u64) * 0x1000)
++                    .unwrap();
++            }
++            for i in 0..route_count {
++                let va = 0x1000_0000 + (i as u64) * 0x1000;
++                let orig = 0x0000_0005_0010_0001 + (i as u64) * 0x10;
++                cluster.map_4k(0, va_id, va, orig);
++                let spec = RouteInstallSpec {
++                    session_id: iter + 1,
++                    owner_gpu_id: 0,
++                    owner_va_space_id: va_id,
++                    target_gpu_id: ((i % 7) + 1) as u32,
++                    va,
++                    original_pte: orig,
++                    target: RouteTarget::PeerVram {
++                        peer_id: (i % 8) as u8,
++                        phys_offset: ((i as u64) * 0x1000) & ((1u64 << 37) - 1),
++                    },
++                    prot: Protection::ReadWriteAtomic,
++                    kind: mmu_v1::PTE_KIND_PITCH,
++                };
++                view.install_route_4k(&spec, |g, vs, v, exp, new_pte| {
++                    cluster.cas_op(g, vs, v, exp, new_pte)
++                })
++                .unwrap();
++            }
++            assert_eq!(view.active_route_count(), route_count);
++            assert_eq!(view.active_bar1_owner_count(), owner_count);
++
++            // Rejects INIT and LIVE before VA-space retirement!
++            assert_eq!(
++                view.on_va_space_dead(va_id, VaSpaceState::Init),
++                Err(RouteError::VaSpaceNotDead)
++            );
++            assert_eq!(
++                view.on_va_space_dead(va_id, VaSpaceState::Live),
++                Err(RouteError::VaSpaceNotDead)
++            );
++            assert_eq!(view.active_route_count(), route_count);
++
++            // Once retired (`Dead`), reclaims every PTE slot and BAR1 owner with 0 leaks.
++            cluster.set_va_state(va_id, VaSpaceState::Dead);
++            let summary = view.on_va_space_dead(va_id, VaSpaceState::Dead).unwrap();
++            assert_eq!(summary.pte_slots_reclaimed, route_count as u32);
++            assert_eq!(summary.bar1_owners_reclaimed, owner_count as u32);
++            assert_eq!(view.active_route_count(), 0);
++            assert_eq!(view.active_bar1_owner_count(), 0);
++        }
++    }
++
++    #[test]
++    fn p3_ac2_reap_dead_ignores_untrusted_inputs_and_preserves_live_zero_pte_workers() {
++        let mut routes = vec![PteRouteSlot::EMPTY; MAX_PTE_ROUTE_RECORDS];
++        let mut owners = vec![Bar1OwnerSlot::EMPTY; MAX_BAR1_OWNER_RECORDS];
++        let mut view = PeerRouteTableView::new(&mut routes, &mut owners);
++        let mut cluster = MockMmuCluster::new();
++
++        let live_worker_va = 11u64;
++        let dead_client_va = 22u64;
++        cluster.set_va_state(live_worker_va, VaSpaceState::Live);
++        cluster.set_va_state(dead_client_va, VaSpaceState::Live);
++
++        // Live worker route whose original PTE word was 0x0 (unmapped/zero) before remap,
++        // and even after simulated zeroing stays in a LIVE VA space.
++        cluster.map_4k(1, live_worker_va, 0x2000_0000, 0x0);
++        let live_id = view
++            .install_route_4k(
++                &RouteInstallSpec {
++                    session_id: 1,
++                    owner_gpu_id: 1,
++                    owner_va_space_id: live_worker_va,
++                    target_gpu_id: 0,
++                    va: 0x2000_0000,
++                    original_pte: 0x0,
++                    target: RouteTarget::PeerWindow {
++                        bus_addr: 0x8000_0000,
++                    },
++                    prot: Protection::ReadWrite,
++                    kind: 0,
++                },
++                |g, vs, v, exp, new_pte| cluster.cas_op(g, vs, v, exp, new_pte),
++            )
++            .unwrap();
++        // Force live worker leaf PTE word to 0x0 while VA space remains LIVE.
++        cluster.map_4k(1, live_worker_va, 0x2000_0000, 0x0);
++
++        // Client route whose VA space subsequently dies.
++        cluster.map_4k(0, dead_client_va, 0x3000_0000, 0x1111);
++        view.install_route_4k(
++            &RouteInstallSpec {
++                session_id: 2,
++                owner_gpu_id: 0,
++                owner_va_space_id: dead_client_va,
++                target_gpu_id: 1,
++                va: 0x3000_0000,
++                original_pte: 0x1111,
++                target: RouteTarget::PeerVram {
++                    peer_id: 1,
++                    phys_offset: 0x28000,
++                },
++                prot: Protection::ReadWrite,
++                kind: 0,
++            },
++            |g, vs, v, exp, new_pte| cluster.cas_op(g, vs, v, exp, new_pte),
++        )
++        .unwrap();
++        view.retain_bar1_owner(1, live_worker_va, 0, 0x0).unwrap();
++        view.retain_bar1_owner(2, dead_client_va, 1, 0x28000)
++            .unwrap();
++
++        cluster.set_va_state(dead_client_va, VaSpaceState::Dead);
++
++        // Untrusted caller explicitly passes the LIVE worker's VA and record ID!
++        let reaped = view.reap_dead(0x2000_0000, live_id, |vs| {
++            cluster
++                .va_states
++                .get(&vs)
++                .copied()
++                .unwrap_or(VaSpaceState::Init)
++        });
++        assert_eq!(reaped.pte_slots_reclaimed, 1);
++        assert_eq!(reaped.bar1_owners_reclaimed, 1);
++        assert_eq!(view.active_route_count(), 1);
++        assert_eq!(view.active_bar1_owner_count(), 1);
++        assert_eq!(view.routes[0].record_id, live_id);
++        assert!(view.routes[0].in_use);
++    }
++
++    #[test]
++    fn p3_ac3_and_ac4_guarded_newest_first_recovery_bigpage_fail_and_fd_lease() {
++        let mut routes = vec![PteRouteSlot::EMPTY; MAX_PTE_ROUTE_RECORDS];
++        let mut owners = vec![Bar1OwnerSlot::EMPTY; MAX_BAR1_OWNER_RECORDS];
++        let mut view = PeerRouteTableView::new(&mut routes, &mut owners);
++        let mut cluster = MockMmuCluster::new();
++        let mut tracker = PeerClientTracker::new([64, 2560]);
++
++        cluster.set_va_state(1, VaSpaceState::Live);
++        for i in 0..3u64 {
++            cluster.map_4k(1, 1, 0x4000_0000 + i * 0x1000, 0xabc0 + i);
++        }
++
++        tracker.register_client(77, 4242, [16, 1280]).unwrap();
++        assert_eq!(
++            tracker.register_client(78, 4243, [16, 1280]),
++            Err(ControlError::PeerClientAlreadyRegistered)
++        );
++        assert_eq!(
++            tracker.check_stop_allowed(),
++            Err(ControlError::PeerClientRegistered)
++        );
++        assert_eq!(
++            tracker.unregister_client(77),
++            Err(ControlError::PeerClientNotClosed)
++        );
++
++        view.retain_bar1_owner(77, 1, 0, 0x28000).unwrap();
++        for i in 0..3u64 {
++            let va = 0x4000_0000 + i * 0x1000;
++            view.install_route_4k(
++                &RouteInstallSpec {
++                    session_id: 77,
++                    owner_gpu_id: 1,
++                    owner_va_space_id: 1,
++                    target_gpu_id: 0,
++                    va,
++                    original_pte: 0xabc0 + i,
++                    target: RouteTarget::PeerVram {
++                        peer_id: 0,
++                        phys_offset: 0x28000 + i * 0x1000,
++                    },
++                    prot: Protection::ReadWrite,
++                    kind: 0,
++                },
++                |g, vs, v, exp, new_pte| cluster.cas_op(g, vs, v, exp, new_pte),
++            )
++            .unwrap();
++        }
++
++        // 1. Refuses without clients_quiesced and refuses while PID is still alive.
++        assert_eq!(
++            view.recover_peer_client(
++                &mut tracker,
++                false,
++                false,
++                &[],
++                || true,
++                |_, _, _, _, _| { unreachable!() }
++            ),
++            Err(ControlError::ClientsNotQuiesced)
++        );
++        assert_eq!(
++            view.recover_peer_client(
++                &mut tracker,
++                true,
++                true,
++                &[],
++                || true,
++                |_, _, _, _, _| { unreachable!() }
++            ),
++            Err(ControlError::PeerClientStillRunning)
++        );
++        assert_eq!(
++            view.recover_peer_client(
++                &mut tracker,
++                true,
++                false,
++                &[],
++                || false,
++                |_, _, _, _, _| { unreachable!() }
++            ),
++            Err(ControlError::WorkersNotParked)
++        );
++
++        // 2. Inject a 64 KiB big-page PDE violation on middle route (0x4000_1000):
++        // recovery MUST park workers first, replay newest-first, fail closed on big-page,
++        // keep BAR1 owners + CPU mailbox loaded + mutated ple_reserved, and block STOP!
++        cluster
++            .leaves
++            .get_mut(&(1, 1, 0x4000_1000))
++            .unwrap()
++            .is_big_page = true;
++        cluster.restore_order.clear();
++        let mut parked_before_first_cas = false;
++        let park_called = core::cell::Cell::new(false);
++        let err = view
++            .recover_peer_client(
++                &mut tracker,
++                true,
++                false,
++                &[],
++                || {
++                    park_called.set(true);
++                    true
++                },
++                |g, vs, v, exp, new_pte| {
++                    if cluster.restore_order.is_empty() {
++                        parked_before_first_cas = park_called.get();
++                    }
++                    cluster.cas_op(g, vs, v, exp, new_pte)
++                },
++            )
++            .unwrap_err();
++        assert!(parked_before_first_cas);
++        assert_eq!(err, ControlError::RouteRestoreFailed { pte_failed: 1 });
++        // Verified newest-first replay order: 0x4000_2000 -> 0x4000_1000 -> 0x4000_0000!
++        assert_eq!(
++            cluster.restore_order,
++            vec![0x4000_2000, 0x4000_1000, 0x4000_0000]
++        );
++        assert_eq!(tracker.state, PeerClientState::RecoveryFailed);
++        assert!(tracker.cpu_mailbox_loaded);
++        assert!(tracker.requester_dma_mapped);
++        assert_eq!(tracker.live_ple_reserved, [16, 1280]);
++        assert_eq!(view.active_bar1_owner_count(), 1);
++        assert_eq!(
++            tracker.check_stop_allowed(),
++            Err(ControlError::PeerClientRegistered)
++        );
++
++        // 3. Clear the big-page fault and verify retry succeeds, releases BAR1 owners,
++        // unloads mailbox, restores ple_reserved[1..2], and unlocks STOP.
++        cluster
++            .leaves
++            .get_mut(&(1, 1, 0x4000_1000))
++            .unwrap()
++            .is_big_page = false;
++        let ok_report = view
++            .recover_peer_client(
++                &mut tracker,
++                true,
++                false,
++                &[],
++                || true,
++                |g, vs, v, exp, n| cluster.cas_op(g, vs, v, exp, n),
++            )
++            .unwrap();
++        assert_eq!(ok_report.restored, 1);
++        assert_eq!(ok_report.pte_failed, 0);
++        assert_eq!(ok_report.bar1_owners_released, 1);
++        assert_eq!(view.active_route_count(), 0);
++        assert_eq!(view.active_bar1_owner_count(), 0);
++        assert_eq!(tracker.state, PeerClientState::None);
++        assert_eq!(tracker.last_outcome, LastPeerOutcome::Recovered);
++        assert!(!tracker.cpu_mailbox_loaded);
++        assert!(!tracker.requester_dma_mapped);
++        assert_eq!(tracker.live_ple_reserved, [64, 2560]);
++        assert_eq!(tracker.check_stop_allowed(), Ok(()));
++
++        // 4. `P3-AC4`: Fd-bound session lease close + CAS skip when PTE changed externally.
++        tracker.register_client(88, 5150, [8, 640]).unwrap();
++        cluster.map_4k(1, 1, 0x5000_0000, 0x2222);
++        cluster.map_4k(1, 1, 0x5000_1000, 0x3333);
++        view.retain_bar1_owner(88, 1, 0, 0x30000).unwrap();
++        for (i, orig) in [(0u64, 0x2222u64), (1u64, 0x3333u64)] {
++            view.install_route_4k(
++                &RouteInstallSpec {
++                    session_id: 88,
++                    owner_gpu_id: 1,
++                    owner_va_space_id: 1,
++                    target_gpu_id: 0,
++                    va: 0x5000_0000 + i * 0x1000,
++                    original_pte: orig,
++                    target: RouteTarget::PeerWindow {
++                        bus_addr: 0x9000_0000 + i * 0x1000,
++                    },
++                    prot: Protection::ReadWrite,
++                    kind: 0,
++                },
++                |g, vs, v, exp, new_pte| cluster.cas_op(g, vs, v, exp, new_pte),
++            )
++            .unwrap();
++        }
++        // Simulate external reallocation of 0x5000_0000 to 0x9999 -> CAS must NOT clobber 0x9999!
++        cluster.map_4k(1, 1, 0x5000_0000, 0x9999);
++        let list_before = view.list_route_records(100, |_| VaSpaceState::Live);
++        assert_eq!(list_before.active, 2);
++        assert_eq!(list_before.va_space_live, 2);
++
++        let lease_rep = view
++            .close_session_lease(
++                &mut tracker,
++                88,
++                &[],
++                || true,
++                |g, vs, v, exp, n| cluster.cas_op(g, vs, v, exp, n),
++            )
++            .unwrap();
++        assert_eq!(lease_rep.restored, 1);
++        assert_eq!(lease_rep.pte_changed_skipped, 1);
++        assert_eq!(cluster.leaves[&(1, 1, 0x5000_0000)].pte, 0x9999);
++        assert_eq!(cluster.leaves[&(1, 1, 0x5000_1000)].pte, 0x3333);
++        assert_eq!(tracker.state, PeerClientState::None);
++        assert_eq!(tracker.live_ple_reserved, [64, 2560]);
++    }
++
++    #[test]
++    fn p3_ac5_ac6_ac7_mailbox_fast_fail_dual_clear_and_pipeline_credit_proofs() {
++        // `P3-AC5`: Fast-fail worker error ack writes status=1, worker=exit_bits, fence, seq LAST.
++        let mut step = 0u32;
++        let mut slots = [CpuMailboxSlotHeader::default(); 4];
++        assert!(slots[2].worker_publish_error_ack(
++            Q38_CPU_MAILBOX_FLAG_RTX_BAR1_RETURN,
++            42,
++            17,
++            2048,
++            &mut step,
++        ));
++        assert!(slots[2].status_write_step < slots[2].worker_write_step);
++        assert!(slots[2].worker_write_step < slots[2].fence_step);
++        assert!(slots[2].fence_step < slots[2].seq_write_step);
++
++        // Coordinator detects sticky error 4 + exact exit_bits immediately on poll #1!
++        assert_eq!(
++            coordinator_poll_step(42, &slots, &[]),
++            CoordinatorPollOutcome::FastFailWorkerError {
++                sticky_error: STICKY_ERR_WORKER_FAST_FAIL,
++                exit_bits: 2048,
++            }
++        );
++
++        // `P3-AC6`: WAKE_WORKERS zeroes BOTH host and remote slot status/exit_reason before ready!
++        let mut host = HostWorkerControl {
++            ready_seq: 42,
++            status: 1,
++            exit_reason: 2048,
++            clear_step: 0,
++            ready_publish_step: 0,
++        };
++        wake_workers_dual_clear(&mut host, &mut slots[2], 43, &mut step);
++        assert_eq!(host.status, 0);
++        assert_eq!(host.exit_reason, 0);
++        assert_eq!(slots[2].status, 0);
++        assert_eq!(slots[2].worker, 0);
++        assert!(host.clear_step < host.ready_publish_step);
++        assert!(slots[2].status_write_step < slots[2].fence_step);
++        assert!(slots[2].fence_step < host.ready_publish_step);
++
++        // `P3-AC7`: Wrap-safe seq consumption, `seq & 1` slot index, credit token, sticky 11/12.
++        assert!(worker_should_consume_seq(0, 1));
++        assert!(worker_should_consume_seq(u32::MAX, 0));
++        assert!(!worker_should_consume_seq(10, 10));
++        assert!(!worker_should_consume_seq(10, 12));
++        assert_eq!(pipeline_slot_index(10), 0);
++        assert_eq!(pipeline_slot_index(11), 1);
++
++        let tok_s1 = credit_token(1, 32);
++        assert!(!can_reuse_pipeline_slot(3, 0, 32));
++        assert!(!can_reuse_pipeline_slot(3, credit_token(1, 16), 32));
++        assert!(can_reuse_pipeline_slot(3, tok_s1, 32));
++
++        assert_eq!(
++            validate_reducer_batch_header(
++                9,
++                5,
++                32,
++                7,
++                &ReducerBatchObservation {
++                    flag_seq: 5,
++                    hdr_seq: 5,
++                    rows: 32,
++                    layer: 7,
++                    fmt: 1,
++                },
++            ),
++            Ok(())
++        );
++        assert_eq!(
++            validate_reducer_batch_header(
++                9,
++                5,
++                32,
++                7,
++                &ReducerBatchObservation {
++                    flag_seq: 4,
++                    hdr_seq: 5,
++                    rows: 32,
++                    layer: 7,
++                    fmt: 1,
++                },
++            ),
++            Err(STICKY_ERR_REDUCER_MISMATCH_MODE8_9)
++        );
++        assert_eq!(
++            validate_reducer_batch_header(
++                10,
++                5,
++                32,
++                7,
++                &ReducerBatchObservation {
++                    flag_seq: 5,
++                    hdr_seq: 5,
++                    rows: 16,
++                    layer: 7,
++                    fmt: 0,
++                },
++            ),
++            Err(STICKY_ERR_REDUCER_MISMATCH_MODE10)
++        );
++    }
++
++    #[test]
++    fn p3_ac8_phase2_die_fence_aborts_poll_and_skips_fenced_mmu_until_bme_and_trpnd_clear() {
++        let mut routes = vec![PteRouteSlot::EMPTY; MAX_PTE_ROUTE_RECORDS];
++        let mut owners = vec![Bar1OwnerSlot::EMPTY; MAX_BAR1_OWNER_RECORDS];
++        let mut view = PeerRouteTableView::new(&mut routes, &mut owners);
++        let mut cluster = MockMmuCluster::new();
++        let mut tracker = PeerClientTracker::new([64, 2560]);
++
++        for gpu in 0..4u32 {
++            cluster.set_va_state(u64::from(gpu + 1), VaSpaceState::Live);
++            cluster.map_4k(
++                gpu,
++                u64::from(gpu + 1),
++                0x6000_0000,
++                0x5000 + u64::from(gpu),
++            );
++        }
++        tracker.register_client(99, 7000, [32, 1280]).unwrap();
++        view.retain_bar1_owner(99, 1, 0, 0x28000).unwrap();
++
++        // Die 0 owns a local route (inside Die 0's MMU), AND surviving Dies 1..3 own routes
++        // pointing into Die 0's BAR1 (`target_gpu_id = 0`).
++        for gpu in 0..4u32 {
++            view.install_route_4k(
++                &RouteInstallSpec {
++                    session_id: 99,
++                    owner_gpu_id: gpu,
++                    owner_va_space_id: u64::from(gpu + 1),
++                    target_gpu_id: 0,
++                    va: 0x6000_0000,
++                    original_pte: 0x5000 + u64::from(gpu),
++                    target: RouteTarget::PeerVram {
++                        peer_id: 0,
++                        phys_offset: 0x28000,
++                    },
++                    prot: Protection::ReadWrite,
++                    kind: 0,
++                },
++                |g, vs, v, exp, n| cluster.cas_op(g, vs, v, exp, n),
++            )
++            .unwrap();
++        }
++        cluster.mmio_touches_by_gpu.clear();
++
++        // 1. Die 0 wedges: coordinator poll immediately aborts with STICKY_ERR_DIE_FENCED!
++        let slots = [CpuMailboxSlotHeader::default(); 4];
++        let draining_fence = [DieFenceSnapshot {
++            gpu_id: 0,
++            die_fenced: true,
++            bme_cleared: true,
++            trpnd_drained: false,
++        }];
++        assert_eq!(
++            coordinator_poll_step(1, &slots, &draining_fence),
++            CoordinatorPollOutcome::AbortedDieFenced {
++                sticky_error: STICKY_ERR_DIE_FENCED,
++                fenced_gpu_id: 0,
++            }
++        );
++
++        // 2. While Die 0 still has TRPND != 0, recovery refuses premature Die 0 slot reclamation
++        // after restoring healthy surviving Dies 3, 2, 1 (newest-first) and performs 0 MMIO on Die 0!
++        assert_eq!(
++            view.recover_peer_client(
++                &mut tracker,
++                true,
++                false,
++                &draining_fence,
++                || true,
++                |g, vs, v, exp, n| cluster.cas_op(g, vs, v, exp, n),
++            ),
++            Err(ControlError::FencedDieDmaStillDraining { gpu_id: 0 })
++        );
++        assert_eq!(cluster.mmio_touches_by_gpu.get(&0).copied().unwrap_or(0), 0);
++        assert_eq!(cluster.mmio_touches_by_gpu.get(&1).copied(), Some(1));
++        assert_eq!(cluster.mmio_touches_by_gpu.get(&2).copied(), Some(1));
++        assert_eq!(cluster.mmio_touches_by_gpu.get(&3).copied(), Some(1));
++        assert_eq!(view.active_route_count(), 1); // Die 0's own route still retained until TRPND==0
++
++        // 3. Once Die 0 reaches BME==0 && TRPND==0 (`nv_rs_uvm_maxwell_stopped`), software slot
++        // reclaims cleanly with 0 MMIO touches to fenced Die 0!
++        let quiesced_fence = [DieFenceSnapshot {
++            gpu_id: 0,
++            die_fenced: true,
++            bme_cleared: true,
++            trpnd_drained: true,
++        }];
++        let rep = view
++            .recover_peer_client(
++                &mut tracker,
++                true,
++                false,
++                &quiesced_fence,
++                || true,
++                |g, vs, v, exp, n| cluster.cas_op(g, vs, v, exp, n),
++            )
++            .unwrap();
++        assert_eq!(rep.mmio_skipped_fenced, 1);
++        assert_eq!(rep.pte_failed, 0);
++        assert_eq!(rep.bar1_owners_released, 1);
++        assert_eq!(cluster.mmio_touches_by_gpu.get(&0).copied().unwrap_or(0), 0);
++        assert_eq!(view.active_route_count(), 0);
++        assert_eq!(view.active_bar1_owner_count(), 0);
++        assert_eq!(tracker.state, PeerClientState::None);
++    }
++}
+diff --git a/src/nvidia/src/uvm/mmu_v1.rs b/src/nvidia/src/uvm/mmu_v1.rs
+index 8a51e37..fe7dd04 100644
+--- a/src/nvidia/src/uvm/mmu_v1.rs
++++ b/src/nvidia/src/uvm/mmu_v1.rs
+@@ -12,6 +12,12 @@ pub const PAGE_4K: u64 = 1 << 12;
+ pub const PAGE_64K: u64 = 1 << 16;
+ pub const PAGE_128K: u64 = 1 << 17;
+ pub const NUM_VA_BITS: u32 = 40;
++/// `NV_MMU_PTE_ADDRESS_VID_PEER` is a 3-bit field (bits `31:29`): peer IDs `0..=7`.
++pub const MAX_PEER_ID: u8 = 7;
++/// `NV_MMU_PTE_ADDRESS_VID` is 25 bits at shift 12: 128 GiB reach per peer/vid aperture.
++pub const PEER_ADDR_LIMIT: u64 = 1u64 << 37;
++/// `NV_MMU_PTE_ADDRESS_SYS` is 28 bits at shift 12: 1 TiB reach for system/BAR1 peer window.
++pub const SYS_ADDR_LIMIT: u64 = 1u64 << 40;
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Aperture {
+@@ -20,9 +26,22 @@ pub enum Aperture {
+     SystemCoherent,
+ }
+ 
++/// Outcome of a 4 KiB-only CAS-guarded PTE replace/restore operation (`P3-AC3`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum PteCasResult {
++    Restored,
++    NotActive,
++    PteChanged { observed: u64 },
++    BigPageRejected,
++    Unmapped,
++    WriteFailed,
++}
++
+ /// `NV_MMU_PDE_*` (64-bit packed dual PDE: low u32 = BIG, high u32 = SMALL).
++pub const PDE_APERTURE_BIG_MASK: u64 = 0x3;
+ pub const PDE_APERTURE_BIG_VIDEO: u64 = 1;
+ pub const PDE_APERTURE_BIG_SYS_COHERENT: u64 = 2;
++pub const PDE_APERTURE_SMALL_MASK: u64 = 0x3 << 32;
+ pub const PDE_APERTURE_SMALL_VIDEO: u64 = 1 << 32;
+ pub const PDE_APERTURE_SMALL_SYS_COHERENT: u64 = 2 << 32;
+ pub const PDE_VOL_SMALL_TRUE: u64 = 1 << 34;
+@@ -33,14 +52,28 @@ pub const PTE_VALID_TRUE: u64 = 1 << 0;
+ pub const PTE_PRIVILEGE_TRUE: u64 = 1 << 1;
+ pub const PTE_READ_ONLY_TRUE: u64 = 1 << 2;
+ pub const PTE_VOL_TRUE: u64 = 1 << 32;
++pub const PTE_APERTURE_MASK: u64 = 0x3 << 33;
+ pub const PTE_APERTURE_VIDEO: u64 = 0 << 33;
+ pub const PTE_APERTURE_PEER: u64 = 1 << 33;
+ pub const PTE_APERTURE_SYS_COHERENT: u64 = 2 << 33;
++pub const PTE_KIND_SHIFT: u32 = 36;
+ pub const PTE_WRITE_DISABLE_TRUE: u64 = 1 << 63;
+ 
+ pub const PTE_KIND_PITCH: u64 = 0x00;
+ pub const PTE_KIND_SMSKED_MESSAGE: u64 = 0xca;
+ 
++/// Returns `true` when the packed dual PDE has an active 64 KiB / 128 KiB big-page child table.
++#[inline]
++pub const fn pde_has_big_page_table(pde: u64) -> bool {
++    (pde & PDE_APERTURE_BIG_MASK) != 0
++}
++
++/// Returns `true` when the packed dual PDE has an active 4 KiB small-page child table.
++#[inline]
++pub const fn pde_has_small_page_table(pde: u64) -> bool {
++    (pde & PDE_APERTURE_SMALL_MASK) != 0
++}
++
+ /// Exact `index_bits_maxwell_64` / `index_bits_maxwell_128`.
+ #[inline]
+ pub const fn index_bits(depth: u32, page_size: u64, big_128k: bool) -> u32 {
+@@ -118,12 +151,45 @@ pub const fn make_pte(aperture: Aperture, phys: u64, prot: Protection, cached: b
+ /// Channel context pages are writable by firmware and privileged on GM107.
+ /// Reject physical addresses that would be truncated by the video PTE field.
+ pub const fn channel_context_pte(phys: u64) -> Option<u64> {
+-    if phys & (PAGE_4K - 1) != 0 || phys >= 1 << 37 {
++    if phys & (PAGE_4K - 1) != 0 || phys >= PEER_ADDR_LIMIT {
+         return None;
+     }
+     Some(make_pte(Aperture::Video, phys, Protection::ReadWriteAtomic, true) | PTE_PRIVILEGE_TRUE)
+ }
+ 
++/// Checked Maxwell MMU v1 4 KiB peer-aperture PTE builder (`NV_MMU_PTE_APERTURE_PEER_MEMORY`).
++/// Enforces `peer_id <= 7`, 4 KiB alignment, 37-bit (`< 128 GiB`) peer offset, and 8-bit `kind`.
++pub const fn make_peer_pte_4k_checked(
++    peer_id: u8,
++    phys: u64,
++    prot: Protection,
++    cached: bool,
++    kind: u64,
++) -> Option<u64> {
++    if peer_id > MAX_PEER_ID
++        || (phys & (PAGE_4K - 1)) != 0
++        || phys >= PEER_ADDR_LIMIT
++        || kind > 0xff
++    {
++        return None;
++    }
++    Some(make_pte(Aperture::Peer(peer_id), phys, prot, cached) | (kind << PTE_KIND_SHIFT))
++}
++
++/// Checked Maxwell MMU v1 4 KiB `SystemCoherent` peer-window / PEX multicast PTE builder.
++/// Enforces 4 KiB alignment, 40-bit (`< 1 TiB`) PCIe bus address reach, and 8-bit `kind`.
++pub const fn make_peer_window_pte_4k_checked(
++    bus_addr: u64,
++    prot: Protection,
++    cached: bool,
++    kind: u64,
++) -> Option<u64> {
++    if (bus_addr & (PAGE_4K - 1)) != 0 || bus_addr >= SYS_ADDR_LIMIT || kind > 0xff {
++        return None;
++    }
++    Some(make_pte(Aperture::SystemCoherent, bus_addr, prot, cached) | (kind << PTE_KIND_SHIFT))
++}
++
+ /// Exact `make_sked_reflected_pte_maxwell` (`uvm_maxwell_mmu.c:289-297`).
+ #[inline]
+ pub const fn make_sked_reflected_pte() -> u64 {
+@@ -179,6 +245,81 @@ mod tests {
+ 
+         let pde = make_pde(Some((0x0_7ffe_0000, true)), Some((0x1_0000_1000, false)));
+         assert_eq!(pde, 0x0100_001e_007f_fe01);
++        assert!(pde_has_big_page_table(pde));
++        assert!(pde_has_small_page_table(pde));
++
++        let small_only = make_pde(None, Some((0x1_0000_1000, false)));
++        assert!(!pde_has_big_page_table(small_only));
++        assert!(pde_has_small_page_table(small_only));
++    }
++
++    #[test]
++    fn checked_peer_and_peer_window_bounds_enforce_maxwell_limits() {
++        // Peer aperture: peer_id 0..=7 and < 128 GiB (37-bit), 4 KiB aligned.
++        assert_eq!(
++            make_peer_pte_4k_checked(
++                3,
++                0x0_8000_1000,
++                Protection::ReadWrite,
++                true,
++                PTE_KIND_PITCH
++            ),
++            Some(0x0000_0002_6080_0011)
++        );
++        assert_eq!(
++            make_peer_pte_4k_checked(
++                7,
++                PEER_ADDR_LIMIT - PAGE_4K,
++                Protection::ReadWrite,
++                false,
++                0
++            ),
++            Some(make_pte(
++                Aperture::Peer(7),
++                PEER_ADDR_LIMIT - PAGE_4K,
++                Protection::ReadWrite,
++                false
++            ))
++        );
++        // Out-of-range peer ID (> 7), >= 128 GiB offset, unaligned offset, bad kind -> None.
++        assert_eq!(
++            make_peer_pte_4k_checked(8, 0x1000, Protection::ReadWrite, false, 0),
++            None
++        );
++        assert_eq!(
++            make_peer_pte_4k_checked(0, PEER_ADDR_LIMIT, Protection::ReadWrite, false, 0),
++            None
++        );
++        assert_eq!(
++            make_peer_pte_4k_checked(0, 0x1001, Protection::ReadWrite, false, 0),
++            None
++        );
++        assert_eq!(
++            make_peer_pte_4k_checked(0, 0x1000, Protection::ReadWrite, false, 0x100),
++            None
++        );
++
++        // PeerWindow (SystemCoherent): < 1 TiB (40-bit), 4 KiB aligned.
++        assert!(make_peer_window_pte_4k_checked(
++            SYS_ADDR_LIMIT - PAGE_4K,
++            Protection::ReadWrite,
++            false,
++            PTE_KIND_PITCH,
++        )
++        .is_some());
++        // Reject >= 1 TiB (e.g. 3.75 TiB unmapped BAR1 0x3bff_0000_0000).
++        assert_eq!(
++            make_peer_window_pte_4k_checked(SYS_ADDR_LIMIT, Protection::ReadWrite, false, 0),
++            None
++        );
++        assert_eq!(
++            make_peer_window_pte_4k_checked(0x3bff_0000_0000, Protection::ReadWrite, false, 0),
++            None
++        );
++        assert_eq!(
++            make_peer_window_pte_4k_checked(0x1234, Protection::ReadWrite, false, 0),
++            None
++        );
+     }
+ }
+ 
+diff --git a/src/nvidia/src/uvm/mod.rs b/src/nvidia/src/uvm/mod.rs
+index 880538c..e25f83e 100644
+--- a/src/nvidia/src/uvm/mod.rs
++++ b/src/nvidia/src/uvm/mod.rs
+@@ -24,6 +24,7 @@ pub mod gpu_ops;
+ pub mod interface_abi;
+ pub mod interface_dispatch;
+ pub mod ioctl;
++pub mod m10_peer_routes;
+ pub mod mmu_v1;
+ pub mod mmu_v2;
+ pub mod mmu_v3;
+diff --git a/src/nvidia/tests/gm107_native_uvm.rs b/src/nvidia/tests/gm107_native_uvm.rs
+index b49d7c4..ec6490f 100644
+--- a/src/nvidia/tests/gm107_native_uvm.rs
++++ b/src/nvidia/tests/gm107_native_uvm.rs
+@@ -42,6 +42,7 @@ static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+ static REJECT_ROOT: AtomicBool = AtomicBool::new(true);
+ static REJECT_LINK: AtomicBool = AtomicBool::new(true);
+ static RETIRED: AtomicBool = AtomicBool::new(false);
++static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+ thread_local! { static WRITES: RefCell<Vec<(usize,u32,u64)>> = const { RefCell::new(Vec::new()) }; }
+ mod rmapi_node {
+     use super::*;
+@@ -118,6 +119,10 @@ include!("../kernel/uvm_page_tree.rs");
+ 
+ #[test]
+ fn maxwell_root_leaf_dma_boundaries_and_revoke() {
++    let _guard = TEST_LOCK.lock().unwrap();
++    REJECT_ROOT.store(true, SeqCst);
++    REJECT_LINK.store(true, SeqCst);
++    RETIRED.store(false, SeqCst);
+     let mut tree = SysmemPageTree::new();
+     assert!(tree.init(0x123400000001, 0));
+     assert_eq!(tree.pages.as_slice()[0].bytes, 65536);
+@@ -163,3 +168,123 @@ fn maxwell_root_leaf_dma_boundaries_and_revoke() {
+     assert!(tree.destroy());
+     assert!(!tree.active && !tree.pending_release);
+ }
++
++#[test]
++fn maxwell_4k_peer_mapping_cas_restore_and_big_page_rejection() {
++    let _guard = TEST_LOCK.lock().unwrap();
++    use nv_rs_core::uvm::m10_peer_routes::{
++        Bar1OwnerSlot, PeerClientTracker, PeerRouteTableView, PteRouteSlot, RouteInstallSpec,
++        RouteTarget, MAX_BAR1_OWNER_RECORDS, MAX_PTE_ROUTE_RECORDS,
++    };
++
++    REJECT_ROOT.store(false, SeqCst);
++    REJECT_LINK.store(false, SeqCst);
++    RETIRED.store(true, SeqCst);
++
++    let mut tree = SysmemPageTree::new();
++    assert!(tree.init(0x123400000002, 0));
++    assert_eq!(tree.publish_maxwell(), status::OK);
++
++    let va_a = 0x0040_0000u64;
++    let va_b = 0x0040_1000u64;
++    assert!(tree.map_page_4k(va_a, 0x20000, false, Protection::ReadWrite, false));
++    assert!(tree.map_page_4k(va_b, 0x21000, false, Protection::ReadWrite, false));
++    let orig_a = tree.read_pte_4k(va_a).unwrap();
++    let orig_b = tree.read_pte_4k(va_b).unwrap();
++
++    // Direct map_page_4k_peer bounds checks: peer_id > 7 and >= 128 GiB fail closed.
++    assert!(!tree.map_page_4k_peer(va_a, 8, 0x28000, Protection::ReadWrite, false, 0));
++    assert!(!tree.map_page_4k_peer(va_a, 0, 1u64 << 37, Protection::ReadWrite, false, 0));
++    assert_eq!(tree.read_pte_4k(va_a).unwrap(), orig_a);
++
++    // PeerWindow >= 1 TiB (e.g. 3.75 TiB unmapped BAR1) fails closed.
++    assert!(!tree.map_page_4k_peer_window(va_a, 0x3bff_0000_0000, Protection::ReadWrite, false, 0,));
++
++    // Couple real Maxwell `SysmemPageTree::cas_replace_pte_4k` with `PeerRouteTableView`!
++    let mut routes = vec![PteRouteSlot::EMPTY; MAX_PTE_ROUTE_RECORDS];
++    let mut owners = vec![Bar1OwnerSlot::EMPTY; MAX_BAR1_OWNER_RECORDS];
++    let mut view = PeerRouteTableView::new(&mut routes, &mut owners);
++    let mut tracker = PeerClientTracker::new([64, 2560]);
++    tracker.register_client(55, 9001, [16, 1280]).unwrap();
++
++    view.install_route_4k(
++        &RouteInstallSpec {
++            session_id: 55,
++            owner_gpu_id: 0,
++            owner_va_space_id: 1,
++            target_gpu_id: 3,
++            va: va_a,
++            original_pte: orig_a,
++            target: RouteTarget::PeerVram {
++                peer_id: 3,
++                phys_offset: 0x0_8000_1000,
++            },
++            prot: Protection::ReadWrite,
++            kind: 0,
++        },
++        |_, _, v, exp, new_pte| tree.cas_replace_pte_4k(v, exp, new_pte),
++    )
++    .unwrap();
++
++    view.install_route_4k(
++        &RouteInstallSpec {
++            session_id: 55,
++            owner_gpu_id: 0,
++            owner_va_space_id: 1,
++            target_gpu_id: 1,
++            va: va_b,
++            original_pte: orig_b,
++            target: RouteTarget::PeerWindow {
++                bus_addr: 0x0000_00f8_0000_0000,
++            },
++            prot: Protection::ReadWrite,
++            kind: 0,
++        },
++        |_, _, v, exp, new_pte| tree.cas_replace_pte_4k(v, exp, new_pte),
++    )
++    .unwrap();
++
++    assert_ne!(tree.read_pte_4k(va_a).unwrap(), orig_a);
++    assert_ne!(tree.read_pte_4k(va_b).unwrap(), orig_b);
++
++    // Inject a 64 KiB big-page dual-PDE on a separate PDE slot (`va_big = 0x0800_0000`) and
++    // verify `read_pte_4k`, `cas_replace_pte_4k`, and `map_page_4k_peer` all reject big pages!
++    let va_big = 0x0800_0000u64;
++    let walk_big = gm107::walk_va(va_big, 17).unwrap();
++    unsafe {
++        let root = tree.pages.as_slice()[0];
++        let big_pde = mmu_v1::make_pde(Some((0x0_7ffe_0000, true)), Some((0x1_0000_1000, false)));
++        assert!(nv_rs_uvm_maxwell_write(
++            root.cpu,
++            root.bytes,
++            walk_big.pde_index,
++            big_pde,
++        ));
++    }
++    assert_eq!(
++        tree.read_pte_4k(va_big),
++        Err(mmu_v1::PteCasResult::BigPageRejected)
++    );
++    assert_eq!(
++        tree.cas_replace_pte_4k(va_big, 0, 1),
++        mmu_v1::PteCasResult::BigPageRejected
++    );
++    assert!(!tree.map_page_4k_peer(va_big, 0, 0x1000, Protection::ReadWrite, false, 0));
++
++    // Close fd-bound session lease (`P3-AC4`): restores BOTH 4 KiB leaves newest-first!
++    let rep = view
++        .close_session_lease(
++            &mut tracker,
++            55,
++            &[],
++            || true,
++            |_, _, v, exp, new_pte| tree.cas_replace_pte_4k(v, exp, new_pte),
++        )
++        .unwrap();
++    assert_eq!(rep.restored, 2);
++    assert_eq!(rep.pte_failed, 0);
++    assert_eq!(tree.read_pte_4k(va_a).unwrap(), orig_a);
++    assert_eq!(tree.read_pte_4k(va_b).unwrap(), orig_b);
++
++    assert!(tree.destroy());
++}
+diff --git a/tests/pci-aer/include/linux/bug.h b/tests/pci-aer/include/linux/bug.h
+new file mode 100644
+index 0000000..d009e4b
+--- /dev/null
++++ b/tests/pci-aer/include/linux/bug.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/nv_rs_aer_mock.h>
 diff --git a/tests/pci-aer/include/linux/nv_rs_aer_mock.h b/tests/pci-aer/include/linux/nv_rs_aer_mock.h
-index 6800b36..506f2b4 100644
+index 6800b36..00bd242 100644
 --- a/tests/pci-aer/include/linux/nv_rs_aer_mock.h
 +++ b/tests/pci-aer/include/linux/nv_rs_aer_mock.h
-@@ -118,6 +118,65 @@ static inline void *memchr_inv(const void *s, int c, size_t n)
+@@ -41,6 +41,7 @@ typedef long ssize_t;
+ #define PTR_ERR(p) ((int)(intptr_t)(p))
+ #define ERR_PTR(e) ((void *)(intptr_t)(e))
+ #define WARN_ON_ONCE(x) (!!(x))
++#define WARN(cond, fmt, ...) do { (void)(cond); (void)(fmt); } while (0)
+ #define might_sleep() do {} while (0)
+ #define GFP_KERNEL 0
+ #define PAGE_SIZE 4096UL
+@@ -118,6 +119,65 @@ static inline void *memchr_inv(const void *s, int c, size_t n)
      return NULL;
  }
  
@@ -555,7 +3809,7 @@ index 6800b36..506f2b4 100644
  /* MMIO & memory */
  static inline u32 readl(const volatile void __iomem *a) { return *(const volatile u32 *)a; }
  static inline void writel(u32 v, volatile void __iomem *a) { *(volatile u32 *)a = v; }
-@@ -125,15 +184,51 @@ static inline u32 ioread32(const volatile void __iomem *a) { return *(const vola
+@@ -125,15 +185,51 @@ static inline u32 ioread32(const volatile void __iomem *a) { return *(const vola
  static inline void memset_io(void __iomem *a, int v, size_t n) { memset(a, v, n); }
  static inline void memcpy_fromio(void *d, const void __iomem *s, size_t n) { memcpy(d, s, n); }
  static inline void mb(void) {}
@@ -610,7 +3864,7 @@ index 6800b36..506f2b4 100644
      return s;
  }
  
-@@ -153,6 +248,14 @@ extern void nv_mock_on_mutex_unlock(struct mutex *m);
+@@ -153,6 +249,14 @@ extern void nv_mock_on_mutex_unlock(struct mutex *m);
  static inline void mutex_init(struct mutex *m) { m->held = 0; m->lock_id = 0; }
  static inline void mutex_lock(struct mutex *m) { assert(!m->held); nv_mock_on_mutex_lock(m); m->held = 1; }
  static inline int mutex_lock_interruptible(struct mutex *m) { mutex_lock(m); return 0; }
@@ -625,7 +3879,7 @@ index 6800b36..506f2b4 100644
  static inline void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; nv_mock_on_mutex_unlock(m); }
  
  typedef struct { int held; } spinlock_t;
-@@ -184,8 +287,20 @@ static inline void kref_put(struct kref *k, void (*rel)(struct kref *))
+@@ -184,8 +288,20 @@ static inline void kref_put(struct kref *k, void (*rel)(struct kref *))
  #define module_param(n, t, p)
  #define module_param_named(n, v, t, p)
  #define MODULE_PARM_DESC(n, d)
@@ -648,7 +3902,7 @@ index 6800b36..506f2b4 100644
  static inline void nv_mock_pr_log(const char *fmt, ...) { (void)fmt; }
  #define pr_info(fmt, ...) nv_mock_pr_log((fmt), ##__VA_ARGS__)
  #define pr_err(fmt, ...) nv_mock_pr_log((fmt), ##__VA_ARGS__)
-@@ -292,6 +407,8 @@ static inline int dma_set_mask(struct device *d, u64 m)
+@@ -292,10 +408,26 @@ static inline int dma_set_mask(struct device *d, u64 m)
  #define PCI_EXP_LNKSTA_NLW 0x03f0
  #define PCI_EXP_DEVCAP 0x04
  #define PCI_EXP_DEVCAP_FLR (1 << 28)
@@ -657,7 +3911,25 @@ index 6800b36..506f2b4 100644
  #define PCI_EXP_TYPE_ENDPOINT 0x0
  #define PCI_EXP_TYPE_ROOT_PORT 0x4
  #define PCI_EXP_TYPE_UPSTREAM 0x5
-@@ -328,7 +445,11 @@ struct pci_dev;
+ #define PCI_EXP_TYPE_DOWNSTREAM 0x6
++#define PCI_EXT_CAP_ID(header) ((header) & 0x0000ffffU)
++#define PCI_EXT_CAP_VER(header) (((header) >> 16) & 0xfU)
++#define PCI_EXT_CAP_NEXT(header) (((header) >> 20) & 0xffcU)
++#define PCI_EXT_CAP_ID_ACS 0x000d
++#define PCI_EXT_CAP_ID_MCAST 0x0012
++#define PCI_ACS_CAP 0x04
++#define PCI_ACS_CTRL 0x06
++#define PCI_ACS_SV 0x0001
++#define PCI_ACS_TB 0x0002
++#define PCI_ACS_RR 0x0004
++#define PCI_ACS_CR 0x0008
++#define PCI_ACS_UF 0x0010
++#define PCI_ACS_EC 0x0020
++#define PCI_ACS_DT 0x0040
+ #define IORESOURCE_IO 0x100
+ #define IORESOURCE_MEM 0x200
+ #define IORESOURCE_UNSET 0x20000000
+@@ -328,7 +460,11 @@ struct pci_dev;
  struct pci_bus {
      unsigned char number;
      int domain;
@@ -669,7 +3941,7 @@ index 6800b36..506f2b4 100644
  };
  struct pci_host_bridge { bool preserve_config; };
  struct pci_driver;
-@@ -367,10 +488,15 @@ struct pci_dev {
+@@ -367,10 +503,20 @@ struct pci_dev {
      int dev_refs;
      struct resource resource[6];
      u16 cfg_cmd;
@@ -682,10 +3954,15 @@ index 6800b36..506f2b4 100644
      int bar5_releases;
 +    void *bar0_backing;
 +    int region0_held;
++    /* 4 KiB config-space image for PCIe extended capabilities (>= 0x100) */
++    u8 *cfg_ext;
++    bool cfg_dead;          /* link down / D3cold: config reads return all-ones */
++    int cfg_ext_writes;     /* every attempted extended-config write (even on dead links) */
++    u16 cfg_ext_ro_off;     /* non-zero: word at this offset ignores writes (sticky bits) */
  };
  
  struct pci_device_id { u32 vendor, device, subvendor, subdevice, class, class_mask; };
-@@ -419,11 +545,33 @@ static inline int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *v)
+@@ -419,11 +565,33 @@ static inline int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *v)
  }
  static inline int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *v)
  {
@@ -721,7 +3998,91 @@ index 6800b36..506f2b4 100644
  static inline unsigned long pci_rebar_get_possible_sizes(struct pci_dev *p, int b)
  {
      (void)p;
-@@ -496,17 +644,23 @@ static inline void pci_disable_device(struct pci_dev *p)
+@@ -438,17 +606,42 @@ static inline struct pci_host_bridge *pci_find_host_bridge(struct pci_bus *b)
+ }
+ static inline int pci_read_config_word(struct pci_dev *p, int pos, u16 *v)
+ {
++    if (p->cfg_dead) {
++        *v = 0xffff;
++        return PCIBIOS_SUCCESSFUL;
++    }
++    if (pos >= 0x100 && pos <= 0xffe && p->cfg_ext) {
++        *v = (u16)(p->cfg_ext[pos] | ((u16)p->cfg_ext[pos + 1] << 8));
++        return PCIBIOS_SUCCESSFUL;
++    }
+     *v = (pos == PCI_COMMAND) ? p->cfg_cmd : 0;
+     return PCIBIOS_SUCCESSFUL;
+ }
+ static inline int pci_write_config_word(struct pci_dev *p, int pos, u16 v)
+ {
+-    if (pos == PCI_COMMAND)
++    if (pos >= 0x100 && pos <= 0xffe) {
++        p->cfg_ext_writes++;
++        if (!p->cfg_dead && p->cfg_ext && pos != p->cfg_ext_ro_off) {
++            p->cfg_ext[pos] = (u8)(v & 0xff);
++            p->cfg_ext[pos + 1] = (u8)(v >> 8);
++        }
++        return PCIBIOS_SUCCESSFUL;
++    }
++    if (pos == PCI_COMMAND && !p->cfg_dead)
+         p->cfg_cmd = v;
+     return PCIBIOS_SUCCESSFUL;
+ }
+ static inline int pci_read_config_dword(struct pci_dev *p, int pos, u32 *v)
+ {
++    if (p->cfg_dead) {
++        *v = 0xffffffffu;
++        return PCIBIOS_SUCCESSFUL;
++    }
++    if (pos >= 0x100 && pos <= 0xffc && p->cfg_ext) {
++        *v = (u32)p->cfg_ext[pos] | ((u32)p->cfg_ext[pos + 1] << 8) |
++             ((u32)p->cfg_ext[pos + 2] << 16) | ((u32)p->cfg_ext[pos + 3] << 24);
++        return PCIBIOS_SUCCESSFUL;
++    }
+     if (pos == PCI_BASE_ADDRESS_1)
+         *v = p->cfg_bar1_lo;
+     else if (pos == PCI_BASE_ADDRESS_2)
+@@ -461,10 +654,38 @@ static inline int pci_read_config_dword(struct pci_dev *p, int pos, u32 *v)
+ }
+ static inline int pci_write_config_dword(struct pci_dev *p, int pos, u32 v)
+ {
+-    if (pos == PCI_BASE_ADDRESS_5)
++    if (pos >= 0x100 && pos <= 0xffc) {
++        p->cfg_ext_writes++;
++        if (!p->cfg_dead && p->cfg_ext && pos != p->cfg_ext_ro_off) {
++            p->cfg_ext[pos] = (u8)(v & 0xffU);
++            p->cfg_ext[pos + 1] = (u8)((v >> 8) & 0xffU);
++            p->cfg_ext[pos + 2] = (u8)((v >> 16) & 0xffU);
++            p->cfg_ext[pos + 3] = (u8)((v >> 24) & 0xffU);
++        }
++        return PCIBIOS_SUCCESSFUL;
++    }
++    if (pos == PCI_BASE_ADDRESS_5 && !p->cfg_dead)
+         p->cfg_bar5 = v;
+     return PCIBIOS_SUCCESSFUL;
+ }
++static inline u16 pci_find_ext_capability(struct pci_dev *p, int cap)
++{
++    u16 pos = 0x100;
++    int hops = 0;
++
++    if (!p || p->cfg_dead || !p->cfg_ext)
++        return 0;
++    while (pos >= 0x100 && pos <= 0xffc && hops++ < 48) {
++        u32 hdr = 0;
++        if (pci_read_config_dword(p, pos, &hdr) != PCIBIOS_SUCCESSFUL ||
++            hdr == 0 || hdr == 0xffffffffU)
++            return 0;
++        if ((int)PCI_EXT_CAP_ID(hdr) == cap)
++            return pos;
++        pos = (u16)PCI_EXT_CAP_NEXT(hdr);
++    }
++    return 0;
++}
+ static inline void pci_release_resource(struct pci_dev *p, int b)
+ {
+     if (b == 5) {
+@@ -496,17 +717,23 @@ static inline void pci_disable_device(struct pci_dev *p)
  }
  static inline int pci_request_region(struct pci_dev *p, int b, const char *n)
  {
@@ -750,7 +4111,7 @@ index 6800b36..506f2b4 100644
      return NULL;
  }
  static inline void __iomem *pci_iomap_range(struct pci_dev *p, int b, unsigned long o, unsigned long l)
-@@ -616,9 +770,10 @@ struct workqueue_struct { int x; };
+@@ -616,9 +843,10 @@ struct workqueue_struct { int x; };
  #define to_delayed_work(w) container_of(w, struct delayed_work, work)
  static inline struct workqueue_struct *alloc_ordered_workqueue(const char *n, unsigned int f)
  {
@@ -762,7 +4123,7 @@ index 6800b36..506f2b4 100644
  }
  static inline void destroy_workqueue(struct workqueue_struct *q) { (void)q; }
  static inline bool queue_delayed_work(struct workqueue_struct *q, struct delayed_work *w, unsigned long d)
-@@ -630,27 +785,47 @@ static inline bool queue_delayed_work(struct workqueue_struct *q, struct delayed
+@@ -630,27 +858,47 @@ static inline bool queue_delayed_work(struct workqueue_struct *q, struct delayed
  }
  static inline unsigned long msecs_to_jiffies(unsigned int m) { return m; }
  
@@ -820,7 +4181,7 @@ index 6800b36..506f2b4 100644
      }
  }
  static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t)
-@@ -659,9 +834,64 @@ static inline unsigned long wait_for_completion_timeout(struct completion *c, un
+@@ -659,9 +907,64 @@ static inline unsigned long wait_for_completion_timeout(struct completion *c, un
      return t;
  }
  
@@ -888,7 +4249,7 @@ index 6800b36..506f2b4 100644
  
  typedef struct { int x; } wait_queue_head_t;
  #define DECLARE_WAIT_QUEUE_HEAD(n) wait_queue_head_t n = {0}
-@@ -796,6 +1026,10 @@ static inline int list_empty(const struct list_head *head)
+@@ -796,6 +1099,10 @@ static inline int list_empty(const struct list_head *head)
  {
      return head->next == head;
  }
@@ -899,7 +4260,7 @@ index 6800b36..506f2b4 100644
  #define list_first_entry(ptr, type, member) container_of((ptr)->next, type, member)
  #define list_last_entry(ptr, type, member) container_of((ptr)->prev, type, member)
  static inline void list_move(struct list_head *list, struct list_head *head)
-@@ -886,12 +1120,15 @@ typedef unsigned long vm_flags_t;
+@@ -886,12 +1193,15 @@ typedef unsigned long vm_flags_t;
  typedef unsigned long pgprot_t;
  typedef unsigned int vm_fault_t;
  #define VM_FAULT_SIGBUS 0x0002
@@ -915,7 +4276,7 @@ index 6800b36..506f2b4 100644
  #define VM_DONTDUMP   0x04000000UL
  #define PAGE_KERNEL   0x1UL
  
-@@ -909,6 +1146,7 @@ struct vm_area_struct {
+@@ -909,6 +1219,7 @@ struct vm_area_struct {
      vm_flags_t vm_flags;
      pgprot_t vm_page_prot;
      const struct vm_operations_struct *vm_ops;
@@ -923,7 +4284,7 @@ index 6800b36..506f2b4 100644
      struct file *vm_file;
      bool linked_in_i_mmap;
  };
-@@ -995,4 +1233,102 @@ static inline struct pci_dev *pci_get_class(unsigned int cls, struct pci_dev *fr
+@@ -995,4 +1306,102 @@ static inline struct pci_dev *pci_get_class(unsigned int cls, struct pci_dev *fr
      return NULL;
  }
  
@@ -2012,6 +5373,496 @@ index 0000000..f4b9f42
 +           checks);
 +    return 0;
 +}
+diff --git a/tests/pci-aer/p3_pex_lifecycle_tests.c b/tests/pci-aer/p3_pex_lifecycle_tests.c
+new file mode 100644
+index 0000000..e71fd96
+--- /dev/null
++++ b/tests/pci-aer/p3_pex_lifecycle_tests.c
+@@ -0,0 +1,484 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Repeatable offline test suite for Phase 3 Tesla M10 PEX8747 PCIe switch
++ * ACS (`0x000d`) relaxation lease, `< 1 TiB` PCIe Multicast (`0x0012`)
++ * group lifecycle, 2x M10 (8-die) switch isolation, and `P3-AC8` automatic
++ * single-die wedge detach + card-wide AER dead-link (`0xffff`) safety.
++ *
++ * Compiles the actual `kernel-open/nvidia/` C sources directly with zero
++ * physical hardware access.
++ */
++#include <linux/nv_rs_aer_mock.h>
++#include "gpu_bridge.h"
++#include "gpu_owner.h"
++#include "rmapi_node.h"
++
++bool nv_mock_hypervisor = false;
++int nv_mock_sync_irq_calls = 0;
++int nv_mock_last_sync_irq = 0;
++
++void nv_mock_on_mutex_lock(struct mutex *m) { (void)m; }
++void nv_mock_on_mutex_unlock(struct mutex *m) { (void)m; }
++void nv_mock_on_sync_irq(unsigned int irq) { (void)irq; }
++struct file *nv_mock_fget(unsigned int fd) { (void)fd; return NULL; }
++
++u64 nv_rs_m10_video_end(void) { return 0x1fb8b0000ULL; }
++bool nv_rs_pci_admitted(u8 c, u32 s, u16 v, u16 d, u16 sv, u16 sd)
++{
++    (void)c; (void)s; (void)v; (void)d; (void)sv; (void)sd;
++    return true;
++}
++int nv_rs_gpu_pm_suspend_begin(void *s, u32 a, bool r, u32 *g) { (void)s; (void)a; (void)r; (void)g; return 1; }
++void nv_rs_gpu_pm_suspend_rollback(void *s) { (void)s; }
++int nv_rs_gpu_pm_resume_begin(void *s, u32 *f, u32 *g) { (void)s; (void)f; (void)g; return 1; }
++void nv_rs_gpu_pm_resume_finish(void *s) { (void)s; }
++int nv_rs_gpu_pm_runtime_suspend(void *s, bool r) { (void)s; (void)r; return 1; }
++int nv_rs_gpu_pm_runtime_resume(void *s, u32 *f) { (void)s; (void)f; return 1; }
++int nv_rs_gpu_pm_verify_alive(void *s) { (void)s; return 0; }
++void nv_rs_modeset_notify_suspend(u32 g) { (void)g; }
++void nv_rs_modeset_notify_resume(u32 g) { (void)g; }
++int nv_rs_rmapi_node_gpu_add(struct pci_dev *p, u32 b) { (void)p; (void)b; return 0; }
++void nv_rs_rmapi_node_gpu_remove(struct pci_dev *p) { (void)p; }
++int nv_rs_rmapi_node_gpu_reader(struct pci_dev *p, int (*r)(void *, u64, u32 *),
++                                void (*rel)(void *), void *c)
++{
++    (void)p; (void)r; (void)rel; (void)c;
++    return 0;
++}
++int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *p, struct nv_rs_gpu_owner *o)
++{
++    (void)p; (void)o;
++    return 0;
++}
++int nv_rs_gpu_registry_publish(void *s, struct nv_rs_pci *p, struct nv_rs_gpu_key *k)
++{
++    (void)s; (void)p; (void)k;
++    return 0;
++}
++int nv_rs_gpu_registry_retire(void *s, const struct nv_rs_gpu_key *k)
++{
++    (void)s; (void)k;
++    return 0;
++}
++int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *k) { (void)k; return 0; }
++size_t nv_rs_gpu_state_size(void) { return 64; }
++size_t nv_rs_gpu_state_align(void) { return 8; }
++int nv_rs_gpu_prepare_owned(struct nv_rs_pci *p, const struct nv_rs_probe_info *i,
++                            void *s, void *o, void (*d)(void *), void (*r)(void *),
++                            int (*l)(void *), void (*u)(void *))
++{
++    (void)p; (void)i; (void)s; (void)o; (void)d; (void)r; (void)l; (void)u;
++    return 0;
++}
++int nv_rs_gpu_set_probe_identity(void *s, u32 d, u32 b, u32 sl, u32 f, u32 fl)
++{
++    (void)s; (void)d; (void)b; (void)sl; (void)f; (void)fl;
++    return 0;
++}
++void nv_rs_gpu_mark_removed(void *s) { (void)s; }
++void nv_rs_gpu_retry_cleanup(void *s) { (void)s; }
++void nv_rs_gpu_release_driver(void *s) { (void)s; }
++
++/* Include actual production C sources */
++#include "gpu_owner.c"
++#include "pci_adapter.c"
++#include "hwmon_adapter.c"
++#include "pci_driver.c"
++
++void nv_mock_on_trpnd_wait(struct pci_dev *p)
++{
++    (void)p;
++    assert(!nv_rs_aer_lock.held);
++}
++bool nv_rs_rmapi_revoke_pci_io(struct pci_dev *p) { (void)p; assert(!nv_rs_aer_lock.held); return false; }
++void nv_rs_rmapi_unfence_pci_io(struct pci_dev *p) { (void)p; assert(!nv_rs_aer_lock.held); }
++bool nv_rs_rmapi_has_active_clients(struct pci_dev *p) { (void)p; assert(!nv_rs_aer_lock.held); return false; }
++
++static unsigned int total_checks = 0;
++#define CHECK(expr) do { assert(expr); total_checks++; } while (0)
++
++#define ACS_OFF   0x140u
++#define MCAST_OFF 0x200u
++
++static void put_u16_le(u8 *buf, u16 pos, u16 v)
++{
++    buf[pos] = (u8)(v & 0xffU);
++    buf[pos + 1] = (u8)((v >> 8) & 0xffU);
++}
++
++static void put_u32_le(u8 *buf, u16 pos, u32 v)
++{
++    buf[pos] = (u8)(v & 0xffU);
++    buf[pos + 1] = (u8)((v >> 8) & 0xffU);
++    buf[pos + 2] = (u8)((v >> 16) & 0xffU);
++    buf[pos + 3] = (u8)((v >> 24) & 0xffU);
++}
++
++static u16 get_u16_le(const u8 *buf, u16 pos)
++{
++    return (u16)(buf[pos] | ((u16)buf[pos + 1] << 8));
++}
++
++static u32 get_u32_le(const u8 *buf, u16 pos)
++{
++    return (u32)buf[pos] | ((u32)buf[pos + 1] << 8) |
++           ((u32)buf[pos + 2] << 16) | ((u32)buf[pos + 3] << 24);
++}
++
++static void init_bus(struct pci_bus *bus, int domain, unsigned char num, struct pci_dev *self)
++{
++    memset(bus, 0, sizeof(*bus));
++    bus->domain = domain;
++    bus->number = num;
++    bus->self = self;
++    INIT_LIST_HEAD(&bus->devices);
++    INIT_LIST_HEAD(&bus->children);
++}
++
++struct mock_m10_card {
++    struct pci_dev root_port;
++    struct pci_dev us_port;
++    struct pci_bus sw_bus;
++    struct pci_dev ds_port[4];
++    struct pci_bus die_bus[4];
++    struct pci_dev die[4];
++    struct nv_rs_pci lease[4];
++    struct nv_rs_gpu_owner owner[4];
++    u32 bar0[4][16];
++    u8 us_cfg_ext[4096];
++    u8 ds_cfg_ext[4][4096];
++};
++
++static void setup_m10_card(struct mock_m10_card *c,
++                           const char *us_bdf,
++                           const char *const ds_bdfs[4],
++                           const char *const die_bdfs[4],
++                           u64 base_bar1_375t,
++                           bool populate_acs,
++                           bool populate_mcast)
++{
++    memset(c, 0, sizeof(*c));
++
++    c->root_port.dev.init_name = "0000:40:02.0";
++    c->root_port.pcie_type = PCI_EXP_TYPE_ROOT_PORT;
++    c->root_port.cfg_cmd = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++
++    c->us_port.dev.init_name = us_bdf;
++    c->us_port.vendor = 0x10b5;
++    c->us_port.device = 0x8747;
++    c->us_port.pcie_type = PCI_EXP_TYPE_UPSTREAM;
++    c->us_port.upstream = &c->root_port;
++    c->us_port.cfg_cmd = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++    c->us_port.cfg_ext = c->us_cfg_ext;
++    init_bus(&c->sw_bus, 0, 0x43, &c->us_port);
++    c->us_port.subordinate = &c->sw_bus;
++
++    if (populate_mcast) {
++        /* Chain: 0x100 vendor-specific (0x000b) -> MCAST_OFF (0x0012) */
++        put_u32_le(c->us_cfg_ext, 0x100, 0x000bU | (1U << 16) | ((u32)MCAST_OFF << 20));
++        put_u32_le(c->us_cfg_ext, MCAST_OFF, PCI_EXT_CAP_ID_MCAST | (1U << 16));
++        put_u16_le(c->us_cfg_ext, MCAST_OFF + NV_RS_MCAST_CTRL, 0x0007U);
++        put_u32_le(c->us_cfg_ext, MCAST_OFF + NV_RS_MCAST_BASE_LO, 0x11110000U);
++        put_u32_le(c->us_cfg_ext, MCAST_OFF + NV_RS_MCAST_BASE_HI, 0x00000022U);
++        put_u32_le(c->us_cfg_ext, MCAST_OFF + NV_RS_MCAST_RCV_LO, 0x00000080U);
++    }
++
++    for (int i = 0; i < 4; i++) {
++        u16 init_acs = (u16)(0x5000U | PCI_ACS_SV | PCI_ACS_TB | PCI_ACS_RR |
++                             PCI_ACS_CR | PCI_ACS_UF | PCI_ACS_EC | (i << 8));
++        u64 bar1_start = base_bar1_375t + (u64)i * (8ULL << 30);
++
++        c->ds_port[i].dev.init_name = ds_bdfs[i];
++        c->ds_port[i].vendor = 0x10b5;
++        c->ds_port[i].device = 0x8747;
++        c->ds_port[i].pcie_type = PCI_EXP_TYPE_DOWNSTREAM;
++        c->ds_port[i].upstream = &c->us_port;
++        c->ds_port[i].bus = &c->sw_bus;
++        c->ds_port[i].cfg_cmd = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++        c->ds_port[i].cfg_ext = c->ds_cfg_ext[i];
++        list_add_tail(&c->ds_port[i].bus_list, &c->sw_bus.devices);
++
++        if (populate_acs && populate_mcast) {
++            put_u32_le(c->ds_cfg_ext[i], 0x100, 0x0001U | (1U << 16) | ((u32)ACS_OFF << 20));
++            put_u32_le(c->ds_cfg_ext[i], ACS_OFF,
++                       PCI_EXT_CAP_ID_ACS | (1U << 16) | ((u32)MCAST_OFF << 20));
++            put_u16_le(c->ds_cfg_ext[i], ACS_OFF + PCI_ACS_CTRL, init_acs);
++            put_u32_le(c->ds_cfg_ext[i], MCAST_OFF, PCI_EXT_CAP_ID_MCAST | (1U << 16));
++        } else if (populate_acs) {
++            put_u32_le(c->ds_cfg_ext[i], 0x100, 0x0001U | (1U << 16) | ((u32)ACS_OFF << 20));
++            put_u32_le(c->ds_cfg_ext[i], ACS_OFF, PCI_EXT_CAP_ID_ACS | (1U << 16));
++            put_u16_le(c->ds_cfg_ext[i], ACS_OFF + PCI_ACS_CTRL, init_acs);
++        }
++        if (populate_mcast) {
++            put_u16_le(c->ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_CTRL, (u16)(0x0003U + i));
++            put_u32_le(c->ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_RCV_LO, 0x00000040U);
++            put_u32_le(c->ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_OVL_LO, 0xaaaa0000U);
++            put_u32_le(c->ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_OVL_HI, 0x000000bbU);
++        }
++
++        init_bus(&c->die_bus[i], 0, (unsigned char)(0x44 + i), &c->ds_port[i]);
++        c->ds_port[i].subordinate = &c->die_bus[i];
++
++        c->die[i].dev.init_name = die_bdfs[i];
++        c->die[i].vendor = 0x10de;
++        c->die[i].device = 0x13bd;
++        c->die[i].subsystem_vendor = 0x10de;
++        c->die[i].subsystem_device = 0x1160;
++        c->die[i].class = (PCI_BASE_CLASS_DISPLAY << 16);
++        c->die[i].pcie_type = PCI_EXP_TYPE_ENDPOINT;
++        c->die[i].upstream = &c->ds_port[i];
++        c->die[i].bus = &c->die_bus[i];
++        c->die[i].enable_cnt = 1;
++        c->die[i].master = true;
++        c->die[i].dev_refs = 1;
++        c->die[i].irq = 100 + i;
++        c->die[i].cfg_cmd = PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++        c->die[i].resource[0] = (struct resource){
++            .start = 0x90000000ULL + (u64)i * 0x1000000ULL,
++            .end   = 0x90ffffffULL + (u64)i * 0x1000000ULL,
++            .flags = IORESOURCE_MEM,
++        };
++        c->die[i].resource[1] = (struct resource){
++            .start = bar1_start,
++            .end   = bar1_start + (8ULL << 30) - 1ULL,
++            .flags = IORESOURCE_MEM,
++        };
++        list_add_tail(&c->die[i].bus_list, &c->die_bus[i].devices);
++
++        c->bar0[i][0] = 0x117000a2U;
++        c->lease[i].pdev = &c->die[i];
++        c->lease[i].bar0 = c->bar0[i];
++        c->lease[i].length = 4096;
++        c->lease[i].probe_boot0 = 0x117000a2U;
++        mutex_init(&c->lease[i].access);
++        kref_init(&c->lease[i].refs);
++
++        init_completion(&c->owner[i].runtime_ready);
++        init_completion(&c->owner[i].runtime_stopped);
++        c->owner[i].pci = &c->lease[i];
++        c->owner[i].gpu = &c->owner[i];
++        pci_set_drvdata(&c->die[i], &c->owner[i]);
++        nv_rs_bound_register(&c->die[i], &c->lease[i], &c->owner[i]);
++    }
++}
++
++static void teardown_m10_card(struct mock_m10_card *c)
++{
++    for (int i = 0; i < 4; i++)
++        nv_rs_bound_unregister(&c->die[i]);
++}
++
++static void test_acs_selective_clear_refcount_rollback_and_vfio_guard(void)
++{
++    static const char *const ds_a[4] = {
++        "0000:43:08.0", "0000:43:09.0", "0000:43:10.0", "0000:43:11.0"
++    };
++    static const char *const die_a[4] = {
++        "0000:44:00.0", "0000:45:00.0", "0000:46:00.0", "0000:47:00.0"
++    };
++    struct mock_m10_card card;
++    u16 orig_ctrl[4];
++
++    nv_mock_lt_reset();
++    nv_rs_m10_set_pex_p2p_enable(false);
++    setup_m10_card(&card, "0000:42:00.0", ds_a, die_a, 0x3bff00000000ULL, true, true);
++    for (int i = 0; i < 4; i++)
++        orig_ctrl[i] = get_u16_le(card.ds_cfg_ext[i], ACS_OFF + PCI_ACS_CTRL);
++
++    /* 1. Fail-closed default when m10_pex_p2p_enable == false */
++    CHECK(!nv_rs_m10_get_pex_p2p_enable());
++    CHECK(nv_rs_m10_pex_acs_acquire(&card.die[0]) == -EPERM);
++    for (int i = 0; i < 4; i++)
++        CHECK(card.ds_port[i].cfg_ext_writes == 0);
++
++    nv_rs_m10_set_pex_p2p_enable(true);
++    CHECK(nv_rs_m10_get_pex_p2p_enable());
++
++    /* 2. Sticky RO bit on port 2 rolls back ports 0..1 cleanly with -EIO */
++    card.ds_port[2].cfg_ext_ro_off = ACS_OFF + PCI_ACS_CTRL;
++    CHECK(nv_rs_m10_pex_acs_acquire(&card.die[0]) == -EIO);
++    for (int i = 0; i < 4; i++)
++        CHECK(get_u16_le(card.ds_cfg_ext[i], ACS_OFF + PCI_ACS_CTRL) == orig_ctrl[i]);
++    card.ds_port[2].cfg_ext_ro_off = 0;
++
++    /* 3. Refcount 0 -> 1 -> 2 -> 1 -> 0 clears ONLY RR|CR (0x000c), preserving SV/TB/UF/EC/high bits */
++    CHECK(nv_rs_m10_pex_acs_acquire(&card.die[0]) == 0);
++    for (int i = 0; i < 4; i++) {
++        u16 now = get_u16_le(card.ds_cfg_ext[i], ACS_OFF + PCI_ACS_CTRL);
++        CHECK((now & (PCI_ACS_RR | PCI_ACS_CR)) == 0);
++        CHECK(now == (u16)(orig_ctrl[i] & ~(u16)(PCI_ACS_RR | PCI_ACS_CR)));
++        CHECK((now & (PCI_ACS_SV | PCI_ACS_TB | PCI_ACS_UF | PCI_ACS_EC)) ==
++              (PCI_ACS_SV | PCI_ACS_TB | PCI_ACS_UF | PCI_ACS_EC));
++    }
++
++    /* Second session (1 -> 2): no additional config writes, preserves original snapshot */
++    int writes_before = card.ds_port[0].cfg_ext_writes;
++    CHECK(nv_rs_m10_pex_acs_acquire(&card.die[3]) == 0);
++    CHECK(card.ds_port[0].cfg_ext_writes == writes_before);
++
++    /* Release first session (2 -> 1): RR|CR stay cleared while second session holds lease */
++    CHECK(nv_rs_m10_pex_acs_release(&card.die[0]) == 0);
++    for (int i = 0; i < 4; i++)
++        CHECK((get_u16_le(card.ds_cfg_ext[i], ACS_OFF + PCI_ACS_CTRL) &
++               (PCI_ACS_RR | PCI_ACS_CR)) == 0);
++
++    /* Release second session (1 -> 0): exact original ACS_CTRL restored on all 4 ports! */
++    CHECK(nv_rs_m10_pex_acs_release(&card.die[3]) == 0);
++    for (int i = 0; i < 4; i++)
++        CHECK(get_u16_le(card.ds_cfg_ext[i], ACS_OFF + PCI_ACS_CTRL) == orig_ctrl[i]);
++    CHECK(nv_rs_m10_pex_acs_release(&card.die[3]) == -ENOENT);
++
++    /* 4. VFIO root-port topology rejected with -EXDEV */
++    card.die[0].upstream = &card.root_port;
++    CHECK(nv_rs_m10_pex_acs_acquire(&card.die[0]) == -EXDEV);
++    card.die[0].upstream = &card.ds_port[0];
++
++    teardown_m10_card(&card);
++}
++
++static void test_mcast_bounds_2card_isolation_and_p3_ac8_wedge_aer_coupling(void)
++{
++    static const char *const ds_a[4] = {
++        "0000:43:08.0", "0000:43:09.0", "0000:43:10.0", "0000:43:11.0"
++    };
++    static const char *const die_a[4] = {
++        "0000:44:00.0", "0000:45:00.0", "0000:46:00.0", "0000:47:00.0"
++    };
++    static const char *const ds_b[4] = {
++        "0000:49:08.0", "0000:49:09.0", "0000:49:10.0", "0000:49:11.0"
++    };
++    static const char *const die_b[4] = {
++        "0000:4a:00.0", "0000:4b:00.0", "0000:4c:00.0", "0000:4d:00.0"
++    };
++    struct mock_m10_card card_a, card_b;
++    struct nv_rs_m10_mc_target targets_a[4];
++    struct nv_rs_m10_mc_target targets_b[4];
++
++    nv_mock_lt_reset();
++    nv_rs_m10_set_pex_p2p_enable(true);
++    setup_m10_card(&card_a, "0000:42:00.0", ds_a, die_a, 0x3bff00000000ULL, true, true);
++    setup_m10_card(&card_b, "0000:48:00.0", ds_b, die_b, 0x3c1f00000000ULL, true, true);
++
++    for (int i = 0; i < 4; i++) {
++        targets_a[i] = (struct nv_rs_m10_mc_target){
++            .die_pdev = &card_a.die[i],
++            .bar1_offset = 0x30000ULL + (u64)i * 0x10000ULL,
++        };
++        targets_b[i] = (struct nv_rs_m10_mc_target){
++            .die_pdev = &card_b.die[i],
++            .bar1_offset = 0x100000ULL,
++        };
++        CHECK(!nv_rs_m10_peer_die_is_fenced(&card_a.die[i]));
++        CHECK(!nv_rs_m10_peer_die_is_fenced(&card_b.die[i]));
++    }
++
++    /* 1. Bounds enforcement: reject >= 1 TiB (3.75 TiB unmapped BAR1), < 64 KiB, unaligned, out-of-BAR1, cross-switch */
++    CHECK(nv_rs_m10_pex_mc_configure(0x3bff00000000ULL, 16, targets_a, 4) == -ERANGE);
++    CHECK(nv_rs_m10_pex_mc_configure(1ULL << 40, 16, targets_a, 4) == -ERANGE);
++    CHECK(nv_rs_m10_pex_mc_configure((1ULL << 40) - 0x8000ULL, 16, targets_a, 4) == -EINVAL);
++    CHECK(nv_rs_m10_pex_mc_configure(0x80000000ULL, 15, targets_a, 4) == -EINVAL); /* < 64 KiB */
++    CHECK(nv_rs_m10_pex_mc_configure(0x80008000ULL, 16, targets_a, 4) == -EINVAL); /* unaligned mc_base */
++
++    targets_a[1].bar1_offset = 0x28000ULL; /* not 64 KiB aligned */
++    CHECK(nv_rs_m10_pex_mc_configure(0x80000000ULL, 16, targets_a, 4) == -EINVAL);
++    targets_a[1].bar1_offset = (8ULL << 30); /* >= 8 GiB BAR1 end */
++    CHECK(nv_rs_m10_pex_mc_configure(0x80000000ULL, 16, targets_a, 4) == -ERANGE);
++    targets_a[1].bar1_offset = 0x40000ULL;
++
++    /* Cross-switch target (Card A + Card B mixed) -> -EXDEV */
++    struct nv_rs_m10_mc_target mixed[2] = { targets_a[0], targets_b[0] };
++    CHECK(nv_rs_m10_pex_mc_configure(0x80000000ULL, 16, mixed, 2) == -EXDEV);
++
++    /* 2. Valid < 1 TiB 64 KiB-aligned multicast on Card A leaves Card B completely untouched */
++    u64 mc_base_a = 0x000000f800000000ULL; /* 992 GiB < 1 TiB */
++    CHECK(nv_rs_m10_pex_mc_configure(mc_base_a, 16, targets_a, 4) == 0);
++    CHECK(nv_rs_m10_pex_mc_configure(mc_base_a, 16, targets_a, 4) == -EBUSY);
++    CHECK(card_b.us_port.cfg_ext_writes == 0);
++    for (int i = 0; i < 4; i++) {
++        u64 exp_ovl = (u64)pci_resource_start(&card_a.die[i], 1) + targets_a[i].bar1_offset;
++        CHECK(card_b.ds_port[i].cfg_ext_writes == 0);
++        CHECK((get_u16_le(card_a.ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_CTRL) &
++               NV_RS_MCAST_CTRL_ENABLE) != 0);
++        CHECK((get_u32_le(card_a.ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_RCV_LO) & 1U) == 1U);
++        CHECK(get_u32_le(card_a.ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_OVL_LO) ==
++              ((u32)(exp_ovl & ~0x3fULL) | 16U));
++        CHECK(get_u32_le(card_a.ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_OVL_HI) ==
++              (u32)(exp_ovl >> 32));
++    }
++
++    /* Clean teardown restores original registers on upstream + all 4 downstream ports */
++    CHECK(nv_rs_m10_pex_mc_teardown(&card_a.die[0]) == 0);
++    CHECK(get_u16_le(card_a.us_cfg_ext, MCAST_OFF + NV_RS_MCAST_CTRL) == 0x0007U);
++    CHECK(get_u32_le(card_a.us_cfg_ext, MCAST_OFF + NV_RS_MCAST_BASE_LO) == 0x11110000U);
++    for (int i = 0; i < 4; i++) {
++        CHECK(get_u16_le(card_a.ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_CTRL) == (u16)(0x0003U + i));
++        CHECK(get_u32_le(card_a.ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_OVL_LO) == 0xaaaa0000U);
++    }
++
++    /* 3. `P3-AC8` Coupling: single-die wedge automatically detaches ONLY Die 0 while Dies 1..3 continue */
++    CHECK(nv_rs_m10_pex_acs_acquire(&card_a.die[0]) == 0);
++    CHECK(nv_rs_m10_pex_mc_configure(mc_base_a, 16, targets_a, 4) == 0);
++
++    nv_rs_pci_fence_wedged_single(&card_a.die[0]);
++    CHECK(nv_rs_m10_peer_die_is_fenced(&card_a.die[0]));
++    CHECK(get_u32_le(card_a.ds_cfg_ext[0], MCAST_OFF + NV_RS_MCAST_RCV_LO) == 0);
++    CHECK(get_u32_le(card_a.ds_cfg_ext[0], MCAST_OFF + NV_RS_MCAST_OVL_LO) == 0);
++    CHECK(get_u32_le(card_a.ds_cfg_ext[0], MCAST_OFF + NV_RS_MCAST_OVL_HI) == 0);
++    CHECK((get_u16_le(card_a.ds_cfg_ext[0], MCAST_OFF + NV_RS_MCAST_CTRL) &
++           NV_RS_MCAST_CTRL_ENABLE) == 0);
++
++    /* Healthy sibling dies 1..3 remain unfenced and still active in the multicast group! */
++    for (int i = 1; i < 4; i++) {
++        CHECK(!nv_rs_m10_peer_die_is_fenced(&card_a.die[i]));
++        CHECK((get_u16_le(card_a.ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_CTRL) &
++               NV_RS_MCAST_CTRL_ENABLE) != 0);
++        CHECK((get_u32_le(card_a.ds_cfg_ext[i], MCAST_OFF + NV_RS_MCAST_RCV_LO) & 1U) == 1U);
++    }
++
++    /* Wedging Dies 1 and 2 drops healthy receivers to 1 (< 2) -> group auto-tears down! */
++    nv_rs_pci_fence_wedged_single(&card_a.die[1]);
++    CHECK((get_u16_le(card_a.us_cfg_ext, MCAST_OFF + NV_RS_MCAST_CTRL) &
++           NV_RS_MCAST_CTRL_ENABLE) != 0); /* 2 receivers (2 & 3) still alive */
++    nv_rs_pci_fence_wedged_single(&card_a.die[2]);
++    CHECK(get_u16_le(card_a.us_cfg_ext, MCAST_OFF + NV_RS_MCAST_CTRL) == 0x0007U);
++    CHECK(get_u16_le(card_a.ds_cfg_ext[3], MCAST_OFF + NV_RS_MCAST_CTRL) == 0x0006U);
++    CHECK(!nv_rs_m10_peer_die_is_fenced(&card_a.die[3]));
++
++    /* Unregistering all 4 dies on Card A automatically restores its lingering ACS lease! */
++    teardown_m10_card(&card_a);
++    for (int i = 0; i < 4; i++)
++        CHECK((get_u16_le(card_a.ds_cfg_ext[i], ACS_OFF + PCI_ACS_CTRL) &
++               (PCI_ACS_RR | PCI_ACS_CR)) == (PCI_ACS_RR | PCI_ACS_CR));
++
++    /* 4. Card-wide AER `perm_failure` on dead `0xffff` link tears down state with ZERO 0xffff config writes */
++    CHECK(nv_rs_m10_pex_acs_acquire(&card_b.die[0]) == 0);
++    CHECK(nv_rs_m10_pex_mc_configure(0x000000f900000000ULL, 16, targets_b, 4) == 0);
++
++    card_b.us_port.cfg_dead = true;
++    int b_us_writes = card_b.us_port.cfg_ext_writes;
++    int b_ds_writes[4];
++    for (int i = 0; i < 4; i++) {
++        card_b.ds_port[i].cfg_dead = true;
++        card_b.die[i].cfg_dead = true;
++        b_ds_writes[i] = card_b.ds_port[i].cfg_ext_writes;
++    }
++
++    CHECK(nv_rs_err_handler.error_detected(&card_b.die[0], pci_channel_io_perm_failure) ==
++          PCI_ERS_RESULT_DISCONNECT);
++    CHECK(card_b.us_port.cfg_ext_writes == b_us_writes);
++    for (int i = 0; i < 4; i++) {
++        CHECK(card_b.ds_port[i].cfg_ext_writes == b_ds_writes[i]);
++        CHECK(nv_rs_m10_peer_die_is_fenced(&card_b.die[i]));
++    }
++
++    teardown_m10_card(&card_b);
++    nv_rs_m10_set_pex_p2p_enable(false);
++}
++
++int main(void)
++{
++    test_acs_selective_clear_refcount_rollback_and_vfio_guard();
++    test_mcast_bounds_2card_isolation_and_p3_ac8_wedge_aer_coupling();
++    printf("{\"p3_pex_lifecycle_checks\":%u,\"physical_device_access\":false}\n", total_checks);
++    return 0;
++}
 diff --git a/tests/pci-aer/rmapi_aer_tests.c b/tests/pci-aer/rmapi_aer_tests.c
 index a4179e5..3ed23e3 100644
 --- a/tests/pci-aer/rmapi_aer_tests.c
@@ -2126,11 +5977,15 @@ index a4179e5..3ed23e3 100644
  
  int main(void)
 diff --git a/tools/test_m10_aer.sh b/tools/test_m10_aer.sh
-index d86e2f2..47f47cc 100755
+index d86e2f2..c576a56 100755
 --- a/tools/test_m10_aer.sh
 +++ b/tools/test_m10_aer.sh
-@@ -13,7 +13,7 @@ CC=${CC:-cc}
- CFLAGS="-std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-format ${EXTRA_CFLAGS:-}"
+@@ -10,10 +10,10 @@ OUT="${NV_RS_AER_TEST_OUT:-$ROOT/target/m10-aer-test}"
+ mkdir -p "$OUT"
+ 
+ CC=${CC:-cc}
+-CFLAGS="-std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-format ${EXTRA_CFLAGS:-}"
++CFLAGS="-std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter ${EXTRA_CFLAGS:-}"
  INC="-I tests/pci-aer/include -I kernel-open/nvidia"
  
 -for src in pci_driver.c gpu_owner.c pci_adapter.c hwmon_adapter.c rmapi_node.c; do
@@ -2138,7 +5993,7 @@ index d86e2f2..47f47cc 100755
      # shellcheck disable=SC2086
      "$CC" $CFLAGS $INC -fsyntax-only "kernel-open/nvidia/$src"
  done
-@@ -25,3 +25,7 @@ done
+@@ -25,3 +25,11 @@ done
  # shellcheck disable=SC2086
  "$CC" $CFLAGS $INC tests/pci-aer/rmapi_aer_tests.c -o "$OUT/rmapi_aer_tests"
  "$OUT/rmapi_aer_tests"
@@ -2146,3 +6001,7 @@ index d86e2f2..47f47cc 100755
 +# shellcheck disable=SC2086
 +"$CC" $CFLAGS $INC tests/pci-aer/owner_lifetime_tests.c -o "$OUT/owner_lifetime_tests"
 +"$OUT/owner_lifetime_tests"
++
++# shellcheck disable=SC2086
++"$CC" $CFLAGS $INC tests/pci-aer/p3_pex_lifecycle_tests.c -o "$OUT/p3_pex_lifecycle_tests"
++"$OUT/p3_pex_lifecycle_tests"

@@ -345,7 +345,7 @@ static bool nv_rs_sysmem_needs_dma32(u32 gpu_id)
             pdev->device != 0x13bd || pdev->subsystem_vendor != PCI_VENDOR_ID_NVIDIA ||
             pdev->subsystem_device != 0x1160)
             continue;
-        if (pci_domain_nr(pdev->bus) == (gpu_id >> 16) &&
+        if (pci_domain_nr(pdev->bus) == (int)(gpu_id >> 16) &&
             pdev->bus->number == ((gpu_id >> 8) & 0xff) &&
             PCI_SLOT(pdev->devfn) == (gpu_id & 0xff))
             return pdev->dev.coherent_dma_mask == DMA_BIT_MASK(32);
@@ -828,7 +828,7 @@ u32 nv_rs_rmapi_os_userd_target(u32 gpu, u64 owner, s32 descriptor, u64 aperture
     }
     node = &nv_rs_rmapi_gpu_nodes[context->gpu];
     if (!node->live || node->io_fenced || node->generation != context->generation || !node->pdev ||
-        pci_domain_nr(node->pdev->bus) != (gpu >> 16) ||
+        pci_domain_nr(node->pdev->bus) != (int)(gpu >> 16) ||
         node->pdev->bus->number != ((gpu >> 8) & 0xff) ||
         PCI_SLOT(node->pdev->devfn) != (gpu & 0xff) ||
         !node->bar1 || node->bar1_size < PAGE_SIZE || page > node->bar1_size - PAGE_SIZE)

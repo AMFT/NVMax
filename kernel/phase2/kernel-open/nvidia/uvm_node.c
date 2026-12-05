@@ -357,6 +357,8 @@ void nv_rs_uvm_maxwell_close(void *opaque)
     struct maxwell_ram_page *pin;
     unsigned long index;
     xa_for_each(&owner->pinned, index, pin) {
+        /* xa_for_each assigns index; nothing in this teardown reads it. */
+        (void)index;
         dma_unmap_page(owner->device, pin->dma, PAGE_SIZE, DMA_BIDIRECTIONAL);
         put_page(pin->page);
         kfree(pin);

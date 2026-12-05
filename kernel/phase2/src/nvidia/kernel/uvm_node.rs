@@ -1,0 +1,1357 @@
+//! Kernel FFI for `/dev/nvidia-rs-uvm` (`kernel-open/nvidia/uvm_node.c`),
+//! wrapping `nv_rs_core::uvm::va_space::KernelFile` and a 5-level GV100 sysmem
+//! GPU page-table walker (`SysmemPageTree`).
+use crate::kernel_vec::KernelVec;
+use crate::rmapi_node;
+use core::ffi::c_void;
+use core::{mem, ptr, slice};
+use nv_rs_abi::NvStatus;
+use nv_rs_core::uvm::gpu_ops::Unavailable;
+use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
+use nv_rs_core::uvm::{mmu_v1, mmu_v2};
+use nv_rs_core::gpu::legacy_hal::mmu_v1 as gm107;
+use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
+use nv_rs_core::uvm::status;
+use nv_rs_core::uvm::va_space::{
+    Backend, ChannelInfo, ChannelResource, Environment, GpuProperties, KernelFile, Protection,
+    RmUserObject, Vma,
+};
+
+extern "C" {
+    fn nv_rs_rmapi_map_uvm_page(owner: *mut c_void, token: u64, index: u64, dma: *mut u64) -> bool;
+    fn nv_rs_uvm_schedule_retirement();
+    fn nv_rs_uvm_maxwell_stopped(owner: *mut c_void) -> bool;
+    fn nv_rs_uvm_maxwell_close(owner: *mut c_void);
+    fn nv_rs_uvm_maxwell_table(owner: *mut c_void, bytes: usize, dma: *mut u64) -> *mut c_void;
+    fn nv_rs_uvm_maxwell_free_table(owner: *mut c_void, bytes: usize, cpu: *mut c_void, dma: u64);
+    fn nv_rs_uvm_maxwell_report_map(owner: *mut c_void, root: u64, va: u64, bytes: u64, verified: u64);
+    fn nv_rs_uvm_maxwell_write(cpu: *mut c_void, bytes: usize, index: u32, word: u64) -> bool;
+    fn nv_rs_uvm_maxwell_map_ram(owner: *mut c_void, address: u64, dma: *mut u64) -> bool;
+    fn nv_rs_uvm_alloc_pt_page(phys_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
+    fn nv_rs_uvm_free_pt_page(cpu_ptr: *mut c_void);
+    fn nv_rs_uvm_cpu_to_phys(cpu_ptr: *mut c_void) -> u64;
+    fn nv_rs_uvm_fault_poll_start();
+    fn nv_rs_uvm_write64(cpu_ptr: *mut c_void, offset: u32, val: u64);
+    fn nv_rs_uvm_write32(cpu_ptr: *mut c_void, offset: u32, val: u32);
+    fn nv_rs_uvm_insert_page(vma: *mut c_void, addr: u64, cpu_ptr: *mut c_void) -> i32;
+    fn nv_rs_uvm_kvzalloc(size: usize) -> *mut c_void;
+    fn nv_rs_uvm_kvfree(ptr: *mut c_void);
+    fn nv_rs_rmapi_os_page_phys(token: u64, page_index: u64, phys: *mut u64) -> u32;
+}
+
+const MAX_RANGES: usize = 4096;
+const MAX_CHANNELS: usize = 1024;
+const MAX_MANAGED_BYTES: u64 = 256 * 1024 * 1024;
+const PAGE_4K: u64 = mmu_v2::PAGE_4K;
+const PAGE_2M: u64 = mmu_v2::PAGE_2M;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HugeMapResult {
+    Mapped,
+    HasSubtable,
+    NoMemory,
+}
+
+pub type UvmFile = KernelFile<MAX_RANGES, MAX_CHANNELS>;
+
+static EMPTY: UvmFile = UvmFile::new();
+
+const EINVAL: i32 = -22;
+const ENOSYS: i32 = -38;
+const EOPNOTSUPP: i32 = -95;
+
+include!("uvm_page_tree.rs");
+
+static mut PAGE_TREES: KernelVec<SysmemPageTree> = KernelVec::new();
+
+fn find_tree_mut(token: u64) -> Option<&'static mut SysmemPageTree> {
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    trees.iter_mut().find(|t| t.active && t.token == token)
+}
+
+fn find_tree(token: u64) -> Option<&'static SysmemPageTree> {
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    trees.iter().find(|t| t.active && t.token == token)
+}
+
+fn alloc_tree(token: u64, gpu_id: u32) -> Option<&'static mut SysmemPageTree> {
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    if trees.iter().any(|t| t.pending_release && t.token == token) { return None; }
+    if let Some(pos) = trees.iter().position(|t| t.active && t.token == token) {
+        return Some(&mut trees.as_mut_slice()[pos]);
+    }
+    let pos = if let Some(pos) = trees.iter().position(|t| !t.active && !t.pending_release) {
+        pos
+    } else {
+        trees.push(SysmemPageTree::new())?
+    };
+    let slice = trees.as_mut_slice();
+    if slice[pos].init(token, gpu_id) {
+        Some(&mut slice[pos])
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SemPool {
+    active: bool,
+    owner: usize,
+    base: u64,
+    length: u64,
+}
+
+impl SemPool {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            owner: 0,
+            base: 0,
+            length: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SemPage {
+    phys: u64,
+    cpu: *mut c_void,
+    pool: u32,
+    index: u32,
+}
+
+impl SemPage {
+    const fn empty() -> Self {
+        Self {
+            phys: 0,
+            cpu: ptr::null_mut(),
+            pool: u32::MAX,
+            index: 0,
+        }
+    }
+}
+
+struct SemaphorePoolTable {
+    pools: KernelVec<SemPool>,
+    pages: KernelVec<SemPage>,
+}
+
+impl SemaphorePoolTable {
+    const fn new() -> Self {
+        Self {
+            pools: KernelVec::new(),
+            pages: KernelVec::new(),
+        }
+    }
+
+    fn find_pool(&self, owner: usize, base: u64) -> Option<usize> {
+        self.pools
+            .iter()
+            .position(|p| p.active && p.owner == owner && p.base == base)
+    }
+
+    fn alloc(&mut self, owner: usize, base: u64, length: u64) -> NvStatus {
+        let count = (length / PAGE_4K) as usize;
+        if count == 0 || count > u32::MAX as usize {
+            return status::INVALID_ARGUMENT;
+        }
+        let pool_idx = if let Some(idx) = self.pools.iter().position(|p| !p.active) {
+            idx
+        } else {
+            let Some(idx) = self.pools.push(SemPool::empty()) else {
+                return status::NO_MEMORY;
+            };
+            idx
+        };
+        let pool_id = pool_idx as u32;
+        let mut search = 0usize;
+        for allocated in 0..count {
+            let mut phys = 0u64;
+            let mut cpu: *mut c_void = ptr::null_mut();
+            if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
+                self.free_pool_pages(pool_id);
+                return status::NO_MEMORY;
+            }
+            let entry = SemPage {
+                phys,
+                cpu,
+                pool: pool_id,
+                index: allocated as u32,
+            };
+            let existing_len = self.pages.len();
+            let mut placed = false;
+            if search < existing_len {
+                let slice = self.pages.as_mut_slice();
+                while search < existing_len {
+                    if slice[search].pool == u32::MAX {
+                        slice[search] = entry;
+                        search += 1;
+                        placed = true;
+                        break;
+                    }
+                    search += 1;
+                }
+            }
+            if !placed {
+                if self.pages.push(entry).is_none() {
+                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
+                    self.free_pool_pages(pool_id);
+                    return status::NO_MEMORY;
+                }
+                search = self.pages.len();
+            }
+        }
+        self.pools.as_mut_slice()[pool_idx] = SemPool {
+            active: true,
+            owner,
+            base,
+            length,
+        };
+        status::OK
+    }
+
+    fn free_pool_pages(&mut self, pool_idx: u32) {
+        for slot in self.pages.iter_mut() {
+            if slot.pool == pool_idx {
+                if !slot.cpu.is_null() {
+                    unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
+                }
+                *slot = SemPage::empty();
+            }
+        }
+    }
+
+    fn free(&mut self, owner: usize, base: u64) {
+        if let Some(pool_idx) = self.find_pool(owner, base) {
+            self.free_pool_pages(pool_idx as u32);
+            self.pools.as_mut_slice()[pool_idx] = SemPool::empty();
+        }
+    }
+
+    fn free_all_for_owner(&mut self, owner: usize) {
+        for pool_idx in 0..self.pools.len() {
+            if self.pools.as_slice()[pool_idx].active
+                && self.pools.as_slice()[pool_idx].owner == owner
+            {
+                self.free_pool_pages(pool_idx as u32);
+                self.pools.as_mut_slice()[pool_idx] = SemPool::empty();
+            }
+        }
+    }
+
+    fn destroy_all(&mut self) {
+        for slot in self.pages.iter() {
+            if !slot.cpu.is_null() {
+                unsafe { nv_rs_uvm_free_pt_page(slot.cpu) };
+            }
+        }
+        self.pages.clear_and_free();
+        self.pools.clear_and_free();
+    }
+}
+
+static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
+static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
+static mut CURRENT_UVM_FILE: usize = 0;
+
+fn valid(file: *mut UvmFile) -> bool {
+    !file.is_null() && (file as usize).is_multiple_of(mem::align_of::<UvmFile>())
+}
+
+/// Kernel UVM backend bridging `va_space::KernelFile` to the 5-level GV100 sysmem page tree
+/// and the RM API node.
+struct KernelUvmBackend;
+
+impl Backend for KernelUvmBackend {
+    fn retain_gpu(
+        &mut self,
+        uuid: &[u8; 16],
+        _rm: &RmUserObject,
+    ) -> Result<Result<GpuProperties, NvStatus>, Unavailable> {
+        Ok(unsafe { rmapi_node::uvm_properties_by_uuid(uuid) }.ok_or(status::INVALID_DEVICE))
+    }
+
+    fn release_gpu(&mut self, _gpu: u8) -> Result<(), Unavailable> {
+        Ok(())
+    }
+
+    fn create_gpu_va_space(
+        &mut self,
+        gpu: u8,
+        rm: &RmUserObject,
+    ) -> Result<Result<u64, NvStatus>, Unavailable> {
+        let token = (u64::from(rm.client) << 32) | u64::from(rm.object);
+        let Some(gpu_id) = (unsafe { rmapi_node::gpu_id_of_minor(gpu) }) else { return Ok(Err(status::INVALID_DEVICE)); };
+        if find_tree(token).is_some() { return Ok(Err(status::INVALID_DEVICE)); }
+        if alloc_tree(token, gpu_id).is_none() {
+            return Ok(Err(status::NO_MEMORY));
+        }
+        Ok(Ok(token))
+    }
+
+    fn set_page_directory(&mut self, gpu_va_space: u64) -> Result<NvStatus, Unavailable> {
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        if tree.root_phys == 0 {
+            return Ok(status::INVALID_STATE);
+        }
+        let client = (gpu_va_space >> 32) as u32;
+        let handle = gpu_va_space as u32;
+        let entries = (tree.pages.as_slice()[0].bytes / 8) as u32;
+        if !tree.maxwell_dma.is_null() {
+            return Ok(tree.publish_maxwell());
+        }
+        Ok(unsafe { rmapi_node::set_vaspace_page_directory_full(client, handle, Some(tree.root_phys), entries, true) })
+    }
+
+    fn destroy_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
+        let client = (gpu_va_space >> 32) as u32;
+        let handle = gpu_va_space as u32;
+        if let Some(tree) = find_tree_mut(gpu_va_space) {
+            if tree.maxwell_dma.is_null() { let _ = unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None) }; }
+            if !tree.destroy() {
+                // The worker retains ownership until RM releases its channel
+                // and the hardware acknowledges retirement.
+                unsafe { nv_rs_uvm_schedule_retirement() };
+            }
+        }
+        Ok(())
+    }
+
+    fn map_external(
+        &mut self,
+        gpu_va_space: u64,
+        memory: &RmUserObject,
+        base: u64,
+        length: u64,
+        offset: u64,
+        attributes: &MappingAttributes,
+    ) -> Result<NvStatus, Unavailable> {
+        let Some((is_video, mem_gpu_id, token_or_vram, size, obj_pte_kind)) =
+            (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) })
+        else {
+            return Ok(status::INVALID_ARGUMENT);
+        };
+        if offset.checked_add(length).is_none_or(|end| end > size) {
+            return Ok(status::INVALID_ARGUMENT);
+        }
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
+        let is_maxwell = !tree.maxwell_dma.is_null();
+        let peer_id = if is_peer_vram {
+            let Some(pid) = (unsafe { rmapi_node::ensure_p2p_peer_id(tree.gpu_id, mem_gpu_id) })
+            else {
+                return Ok(status::INVALID_STATE);
+            };
+            pid
+        } else {
+            0
+        };
+        if is_peer_vram && is_maxwell {
+            // Maxwell MMU v1 4 KiB peer VRAM mapping (`NV_MMU_PTE_APERTURE_PEER_MEMORY`):
+            // fail closed on out-of-range peer ID (> 7), >= 128 GiB peer offset,
+            // non-4K alignment, non-pitch/compressed formats, >= 1 TiB VA, or big-page PDEs.
+            if attributes.format_type != 0 || attributes.compression_type != 0 {
+                return Ok(status::NOT_SUPPORTED);
+            }
+            if peer_id > mmu_v1::MAX_PEER_ID {
+                return Ok(status::INVALID_ARGUMENT);
+            }
+            if ((base | length | offset | token_or_vram) & (PAGE_4K - 1)) != 0 {
+                return Ok(status::INVALID_ARGUMENT);
+            }
+            if base
+                .checked_add(length)
+                .is_none_or(|end| end > mmu_v1::SYS_ADDR_LIMIT)
+            {
+                return Ok(status::INVALID_ARGUMENT);
+            }
+            let Some(phys_end) = token_or_vram
+                .checked_add(offset)
+                .and_then(|start| start.checked_add(length))
+            else {
+                return Ok(status::INVALID_ARGUMENT);
+            };
+            if phys_end > mmu_v1::PEER_ADDR_LIMIT {
+                return Ok(status::INVALID_ARGUMENT);
+            }
+            let mut probe = 0u64;
+            while probe < length {
+                if tree.maxwell_has_big_page_pde(base + probe) {
+                    return Ok(status::NOT_SUPPORTED);
+                }
+                probe += PAGE_4K;
+            }
+        }
+        let pte_is_video = is_video && !is_peer_vram;
+        let (mut prot, mut cached) = mmu_v2::decode_external_attrs(
+            attributes.mapping_type,
+            attributes.caching_type,
+            pte_is_video,
+        );
+        if is_peer_vram {
+            // Hardware PCIe P2P Mailbox (`NV_MMU_PTE_APERTURE_PEER_MEMORY`):
+            // uncached in local L2 (`VOL=1`), PCIe atomics disabled (`ATOMIC_DISABLE=1`).
+            cached = false;
+            if matches!(prot, Protection::ReadWriteAtomic) {
+                prot = Protection::ReadWrite;
+            }
+        }
+        let kind = if is_peer_vram {
+            mmu_v2::PTE_KIND_PITCH
+        } else if attributes.format_type == 1 {
+            mmu_v2::PTE_KIND_GENERIC_16BX2
+        } else {
+            u64::from(obj_pte_kind)
+        };
+        let start_page = offset / PAGE_4K;
+        let mut verified_bytes = 0;
+        let mut cur = 0u64;
+        while cur < length {
+            let va = base + cur;
+            if is_video
+                && !is_maxwell
+                && (va & (PAGE_2M - 1)) == 0
+                && (length - cur) >= PAGE_2M
+            {
+                let phys = token_or_vram + offset + cur;
+                if (phys & (PAGE_2M - 1)) == 0 {
+                    let pte = if is_peer_vram {
+                        mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind)
+                    } else {
+                        mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
+                    };
+                    match tree.write_pte_2m(va, pte) {
+                        HugeMapResult::Mapped => {
+                            cur += PAGE_2M;
+                            continue;
+                        }
+                        HugeMapResult::NoMemory => return Ok(status::NO_MEMORY),
+                        HugeMapResult::HasSubtable => {}
+                    }
+                }
+            }
+            let page_idx = cur / PAGE_4K;
+            let mapped = if is_peer_vram {
+                let phys = token_or_vram + offset + cur;
+                tree.map_page_4k_peer(va, peer_id, phys, prot, cached, kind)
+            } else if is_video {
+                let phys = token_or_vram + offset + cur;
+                tree.map_page_4k_kind(va, phys, true, prot, cached, kind)
+            } else if is_maxwell {
+                let mut dma = 0;
+                if !unsafe { nv_rs_rmapi_map_uvm_page(tree.maxwell_dma, token_or_vram, start_page + page_idx, &mut dma) } {
+                    return Ok(status::INVALID_ARGUMENT);
+                }
+                let word = mmu_v1::make_pte(mmu_v1::Aperture::SystemCoherent, dma, prot, cached);
+                let expected = word | kind << 36;
+                let installed = tree.write_maxwell_4k(va, expected);
+                if installed && tree.maxwell_mapping_matches(va, expected) {
+                    verified_bytes += PAGE_4K;
+                }
+                installed
+            } else {
+                let mut p = 0u64;
+                if unsafe { nv_rs_rmapi_os_page_phys(token_or_vram, start_page + page_idx, &mut p) }
+                    != 0
+                {
+                    return Ok(status::INVALID_ARGUMENT);
+                }
+                tree.map_page_4k_kind(va, p, false, prot, cached, kind)
+            };
+            if !mapped {
+                return Ok(status::NO_MEMORY);
+            }
+            cur += PAGE_4K;
+        }
+        if !tree.maxwell_dma.is_null() && !is_video {
+            unsafe { nv_rs_uvm_maxwell_report_map(tree.maxwell_dma, tree.root_phys, base, length, verified_bytes) };
+        }
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        Ok(status::OK)
+    }
+
+    fn unmap_external(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<(), Unavailable> {
+        if let Some(tree) = find_tree(gpu_va_space) {
+            tree.unmap_range(base, length);
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        }
+        Ok(())
+    }
+
+    fn retain_channel(
+        &mut self,
+        _gpu_va_space: u64,
+        _channel: &RmUserObject,
+    ) -> Result<Result<ChannelInfo, NvStatus>, Unavailable> {
+        Err(Unavailable("use retain_channel_into"))
+    }
+
+    fn retain_channel_into(
+        &mut self,
+        gpu_va_space: u64,
+        channel: &RmUserObject,
+        out: &mut ChannelInfo,
+    ) -> Result<NvStatus, Unavailable> {
+        let Some(tree) = find_tree(gpu_va_space) else { return Ok(status::INVALID_STATE); };
+        let Some((runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size)) =
+            (unsafe { rmapi_node::lookup_channel(channel.client, channel.object, Some(tree.gpu_id)) })
+        else {
+            return Ok(status::INVALID_CHANNEL);
+        };
+        // channel_alloc already wrote the exact GV100 PDB words (0x200..0x20c, 0x298, 0x2a0..)
+        // via channel_image::PdbWords using the PageDir committed in set_page_directory.
+        out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
+        out.runlist_id = runlist_id;
+        out.tsg = Some(group_id);
+        if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+            out.resources[0] = ChannelResource {
+                id: 0,
+                descriptor: ctx_vram,
+                alignment: PAGE_4K,
+                size: ctx_size,
+                page_size: PAGE_4K,
+            };
+            out.resource_count = 1;
+        } else {
+            out.resource_count = 0;
+        }
+        Ok(status::OK)
+    }
+
+    #[inline(never)]
+    fn map_channel_resource(
+        &mut self,
+        gpu_va_space: u64,
+        resource: &ChannelResource,
+        va: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        if resource.descriptor == 0 || resource.size == 0 {
+            return Ok(status::INVALID_STATE);
+        }
+        if resource.size & (PAGE_4K - 1) != 0 || resource.descriptor.checked_add(resource.size).is_none()
+            || va.checked_add(resource.size).is_none()
+        {
+            return Ok(status::INVALID_ARGUMENT);
+        }
+        if !tree.maxwell_dma.is_null()
+            && (resource.descriptor & (PAGE_4K - 1) != 0 || resource.descriptor + resource.size > 1 << 37)
+        {
+            return Ok(status::INVALID_ADDRESS);
+        }
+        let pages = resource.size / PAGE_4K;
+        for i in 0..pages {
+            let address = va + i * PAGE_4K;
+            let phys = resource.descriptor + i * PAGE_4K;
+            let mapped = if tree.maxwell_dma.is_null() {
+                tree.map_page_4k(address, phys, true, Protection::ReadWriteAtomic, true)
+            } else {
+                let Some(entry) = nv_rs_core::uvm::mmu_v1::channel_context_pte(phys) else {
+                    return Ok(status::INVALID_ADDRESS);
+                };
+                tree.write_maxwell_4k(address, entry)
+            };
+            if !mapped {
+                return Ok(status::NO_MEMORY);
+            }
+        }
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        Ok(status::OK)
+    }
+
+    fn unmap_channel_resource(
+        &mut self,
+        gpu_va_space: u64,
+        va: u64,
+        size: u64,
+    ) -> Result<(), Unavailable> {
+        if let Some(tree) = find_tree(gpu_va_space) {
+            for i in 0..(size / PAGE_4K) {
+                tree.unmap_page_4k(va + i * PAGE_4K);
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_channel(
+        &mut self,
+        gpu_va_space: u64,
+        channel: u64,
+        resources: &[(u32, u64)],
+    ) -> Result<NvStatus, Unavailable> {
+        let client = (channel >> 32) as u32;
+        let handle = channel as u32;
+        let Some(tree) = find_tree_mut(gpu_va_space) else { return Ok(status::INVALID_STATE); };
+        let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, Some(gpu_va_space), resources) };
+        if st != status::OK { return Ok(st); }
+        // Map the 3 global GR circular buffers (BUNDLE_CB, PAGEPOOL, ATTRIBUTE_CB)
+        // referenced by the saved golden context image into the client's V2 VA space.
+        if tree.maxwell_dma.is_null() && !resources.is_empty() {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
+            for &(va, phys, size) in &globals {
+                if va != 0 && phys != 0 && size != 0 {
+                    let pages = size / PAGE_4K;
+                    for i in 0..pages {
+                        let _ = tree.map_page_4k(
+                            va + i * PAGE_4K,
+                            phys + i * PAGE_4K,
+                            true,
+                            Protection::ReadWriteAtomic,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        Ok(st)
+    }
+
+    fn stop_channel(&mut self, channel: u64) -> Result<(), Unavailable> {
+        let client = (channel >> 32) as u32;
+        let handle = channel as u32;
+        unsafe { rmapi_node::stop_channel_context(client, handle) };
+        Ok(())
+    }
+
+    fn release_channel(&mut self, _channel: u64) -> Result<(), Unavailable> {
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn semaphore_pool_alloc(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+        Ok(table.alloc(owner, base, length))
+    }
+
+    fn semaphore_pool_map_kernel(&mut self, _base: u64, _gpu: u8) -> Result<NvStatus, Unavailable> {
+        Ok(status::OK)
+    }
+
+    #[inline(never)]
+    fn semaphore_pool_map_user(
+        &mut self,
+        base: u64,
+        gpu_va_space: u64,
+        protection: Protection,
+        cached: bool,
+    ) -> Result<NvStatus, Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        let Some(pool_idx) = table.find_pool(owner, base) else {
+            return Ok(status::INVALID_ADDRESS);
+        };
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        for slot in table.pages.iter() {
+            if slot.pool == pool_idx as u32 {
+                let va = base + u64::from(slot.index) * PAGE_4K;
+                if !tree.map_page_4k(va, slot.phys, false, protection, cached) {
+                    return Ok(status::NO_MEMORY);
+                }
+            }
+        }
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        Ok(status::OK)
+    }
+
+    fn semaphore_pool_unmap_user(
+        &mut self,
+        base: u64,
+        gpu_va_space: u64,
+    ) -> Result<(), Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        if let Some(pool_idx) = table.find_pool(owner, base) {
+            let length = table.pools.as_slice()[pool_idx].length;
+            if let Some(tree) = find_tree(gpu_va_space) {
+                for i in 0..(length / PAGE_4K) {
+                    tree.unmap_page_4k(base + i * PAGE_4K);
+                }
+                unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+            }
+        }
+        Ok(())
+    }
+
+    fn semaphore_pool_map_cpu(&mut self, base: u64) -> Result<NvStatus, Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let vma = unsafe { *ptr::addr_of!(CURRENT_MMAP_VMA) };
+        if vma.is_null() {
+            return Ok(status::INVALID_STATE);
+        }
+        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        let Some(pool_idx) = table.find_pool(owner, base) else {
+            return Ok(status::INVALID_ADDRESS);
+        };
+        for slot in table.pages.iter() {
+            if slot.pool == pool_idx as u32 {
+                let va = base + u64::from(slot.index) * PAGE_4K;
+                if unsafe { nv_rs_uvm_insert_page(vma, va, slot.cpu) } != 0 {
+                    return Ok(status::NO_MEMORY);
+                }
+            }
+        }
+        Ok(status::OK)
+    }
+
+    fn semaphore_pool_free(&mut self, base: u64) -> Result<(), Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let table = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
+        table.free(owner, base);
+        Ok(())
+    }
+
+    fn map_sked_reflected(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        let pages = length / PAGE_4K;
+        for i in 0..pages {
+            if !tree.map_sked_reflected_4k(base + i * PAGE_4K) {
+                return Ok(status::NO_MEMORY);
+            }
+        }
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        Ok(status::OK)
+    }
+
+    fn unmap_sked_reflected(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<(), Unavailable> {
+        if let Some(tree) = find_tree(gpu_va_space) {
+            for i in 0..(length / PAGE_4K) {
+                tree.unmap_page_4k(base + i * PAGE_4K);
+            }
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn managed_map_cpu_gpu(&mut self, base: u64, length: u64) -> Result<NvStatus, Unavailable> {
+        if length == 0 || !length.is_multiple_of(PAGE_4K) || length > MAX_MANAGED_BYTES {
+            return Ok(status::NO_MEMORY);
+        }
+        let vma = unsafe { *ptr::addr_of!(CURRENT_MMAP_VMA) };
+        if vma.is_null() {
+            return Ok(status::INVALID_STATE);
+        }
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let slot_idx = if let Some(idx) = table.iter().position(|e| !e.active) {
+            idx
+        } else {
+            let Some(idx) = table.push(ManagedRange::empty()) else {
+                return Ok(status::NO_MEMORY);
+            };
+            idx
+        };
+        let pages = (length / PAGE_4K) as usize;
+        let ptr_array = unsafe {
+            nv_rs_uvm_kvzalloc(pages.saturating_mul(mem::size_of::<*mut c_void>()))
+                .cast::<*mut c_void>()
+        };
+        if ptr_array.is_null() {
+            return Ok(status::NO_MEMORY);
+        }
+        let on_demand = unsafe { rmapi_node::is_replayable_fault_buffer_enabled() };
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let mut allocated = 0usize;
+        let mut failed = false;
+        for i in 0..pages {
+            let mut phys = 0u64;
+            let mut cpu: *mut c_void = ptr::null_mut();
+            if unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) } != 0 {
+                failed = true;
+                break;
+            }
+            unsafe { ptr::write(ptr_array.add(i), cpu) };
+            allocated = i + 1;
+            let va = base + (i as u64) * PAGE_4K;
+            if unsafe { nv_rs_uvm_insert_page(vma, va, cpu) } != 0 {
+                failed = true;
+                break;
+            }
+            if !on_demand {
+                for tree in trees.iter_mut() {
+                    if tree.active
+                        && !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false)
+                    {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+        if failed {
+            for i in 0..allocated {
+                if !on_demand {
+                    for tree in trees.iter() {
+                        if tree.active {
+                            tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
+                        }
+                    }
+                }
+                let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+                if !cpu.is_null() {
+                    unsafe { nv_rs_uvm_free_pt_page(cpu) };
+                }
+            }
+            unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
+            if !on_demand {
+                for tree in trees.iter() {
+                    if tree.active {
+                        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                    }
+                }
+            }
+            return Ok(status::NO_MEMORY);
+        }
+        if !on_demand {
+            for tree in trees.iter() {
+                if tree.active {
+                    unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+                }
+            }
+        }
+        table.as_mut_slice()[slot_idx] = ManagedRange {
+            active: true,
+            owner,
+            base,
+            pages: pages as u32,
+            cpu_pages: ptr_array,
+        };
+        if on_demand {
+            unsafe { nv_rs_uvm_fault_poll_start() };
+        }
+        Ok(status::OK)
+    }
+
+    fn managed_unmap(&mut self, base: u64) -> Result<(), Unavailable> {
+        let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        if let Some(slot) = table.iter_mut().find(|e| e.active && e.base == base) {
+            free_managed_range_slot(slot);
+        }
+        Ok(())
+    }
+
+    fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
+        let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
+        let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
+        let Some(pool_idx) = table.pools.iter().position(|p| {
+            p.active && p.owner == owner && addr >= p.base && addr + 4 <= p.base + p.length
+        }) else {
+            return Ok(status::INVALID_ADDRESS);
+        };
+        let rel = addr - table.pools.as_slice()[pool_idx].base;
+        let page_idx = (rel / PAGE_4K) as u32;
+        let page_off = (rel % PAGE_4K) as u32;
+        for slot in table.pages.iter() {
+            if slot.pool == pool_idx as u32 && slot.index == page_idx && !slot.cpu.is_null() {
+                unsafe { nv_rs_uvm_write32(slot.cpu, page_off, payload) };
+                return Ok(status::OK);
+            }
+        }
+        Ok(status::INVALID_ADDRESS)
+    }
+
+    #[inline(never)]
+    fn managed_prefetch_gpu(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        if length == 0 {
+            return Ok(status::OK);
+        }
+        let Some(tree) = find_tree_mut(gpu_va_space) else {
+            return Ok(status::INVALID_STATE);
+        };
+        let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let pages = length / PAGE_4K;
+        for i in 0..pages {
+            let va = base + i * PAGE_4K;
+            let Some(range) = table.iter().find(|r| {
+                r.active && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+            }) else {
+                return Ok(status::INVALID_ADDRESS);
+            };
+            let page_idx = ((va - range.base) / PAGE_4K) as usize;
+            if range.cpu_pages.is_null() || page_idx >= range.pages as usize {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+            if cpu.is_null() {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            let phys = unsafe { nv_rs_uvm_cpu_to_phys(cpu) };
+            if phys == 0 {
+                return Ok(status::INVALID_ADDRESS);
+            }
+            if !tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+                return Ok(status::NO_MEMORY);
+            }
+        }
+        unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        Ok(status::OK)
+    }
+
+    #[inline(never)]
+    fn managed_unmap_gpu(
+        &mut self,
+        gpu_va_space: u64,
+        base: u64,
+        length: u64,
+    ) -> Result<(), Unavailable> {
+        if length == 0 {
+            return Ok(());
+        }
+        if let Some(tree) = find_tree(gpu_va_space) {
+            let pages = length / PAGE_4K;
+            for i in 0..pages {
+                tree.unmap_page_4k(base + i * PAGE_4K);
+            }
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ManagedRange {
+    active: bool,
+    owner: usize,
+    base: u64,
+    pages: u32,
+    cpu_pages: *mut *mut c_void,
+}
+
+impl ManagedRange {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            owner: 0,
+            base: 0,
+            pages: 0,
+            cpu_pages: ptr::null_mut(),
+        }
+    }
+}
+
+static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
+
+fn free_managed_range_slot(slot: &mut ManagedRange) {
+    if !slot.active {
+        return;
+    }
+    let pages = slot.pages as usize;
+    let ptr_array = slot.cpu_pages;
+    let base = slot.base;
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    for i in 0..pages {
+        for tree in trees.iter() {
+            if tree.active {
+                tree.unmap_page_4k(base + (i as u64) * PAGE_4K);
+            }
+        }
+        if !ptr_array.is_null() {
+            let cpu = unsafe { ptr::read(ptr_array.add(i)) };
+            if !cpu.is_null() {
+                unsafe { nv_rs_uvm_free_pt_page(cpu) };
+            }
+        }
+    }
+    if !ptr_array.is_null() {
+        unsafe { nv_rs_uvm_kvfree(ptr_array.cast()) };
+    }
+    for tree in trees.iter() {
+        if tree.active {
+            unsafe { rmapi_node::flush_gpu_tlb(tree.gpu_id, tree.root_phys) };
+        }
+    }
+    *slot = ManagedRange::empty();
+}
+
+fn free_managed_ranges_for_owner(owner: usize) {
+    let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+    for slot in table.iter_mut() {
+        if slot.active && slot.owner == owner {
+            free_managed_range_slot(slot);
+        }
+    }
+}
+
+/// On-demand `FaultPageMapper` bridging GV100 replayable MMU faults to `MANAGED_RANGES`
+/// and active `PAGE_TREES`.
+struct ManagedFaultMapper;
+
+impl FaultPageMapper for ManagedFaultMapper {
+    fn map_fault_page(&mut self, fault: &CoalescedFault) -> FaultMapResult {
+        let va = fault.page_va;
+        let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+        let Some(range) = table.iter().find(|r| {
+            r.active && va >= r.base && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
+        }) else {
+            return FaultMapResult::Cancel;
+        };
+        let page_idx = ((va - range.base) / PAGE_4K) as usize;
+        if range.cpu_pages.is_null() || page_idx >= range.pages as usize {
+            return FaultMapResult::Cancel;
+        }
+        let cpu = unsafe { ptr::read(range.cpu_pages.add(page_idx)) };
+        if cpu.is_null() {
+            return FaultMapResult::Cancel;
+        }
+        let phys = unsafe { nv_rs_uvm_cpu_to_phys(cpu) };
+        if phys == 0 {
+            return FaultMapResult::Cancel;
+        }
+
+        // Finding A (integrated / unified-memory THP preservation): if the
+        // faulting VA lies inside a 2 MiB-aligned sub-range whose 512 backing
+        // pages are physically contiguous and 2 MiB-aligned, install a single
+        // 2 MiB PDE0 entry instead of splitting into 512 x 4 KiB PTEs.
+        let mut huge_2m: Option<(u64, u64)> = None;
+        if let Some(aligned_va) =
+            nv_rs_core::uvm::replayable_faults::coalesce_2m_pmd_base(va, range.base, range.pages)
+        {
+            let base_idx = ((aligned_va - range.base) / PAGE_4K) as usize;
+            let base_cpu = unsafe { ptr::read(range.cpu_pages.add(base_idx)) };
+            if !base_cpu.is_null() {
+                let base_phys = unsafe { nv_rs_uvm_cpu_to_phys(base_cpu) };
+                if base_phys != 0 && (base_phys & (PAGE_2M - 1)) == 0 {
+                    let mut contiguous = true;
+                    for i in 1..512usize {
+                        let c = unsafe { ptr::read(range.cpu_pages.add(base_idx + i)) };
+                        if c.is_null()
+                            || unsafe { nv_rs_uvm_cpu_to_phys(c) }
+                                != base_phys + (i as u64) * PAGE_4K
+                        {
+                            contiguous = false;
+                            break;
+                        }
+                    }
+                    if contiguous {
+                        huge_2m = Some((aligned_va, base_phys));
+                    }
+                }
+            }
+        }
+
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let mut mapped_any = false;
+        let mut target_pdb = 0u64;
+        let mut active_trees = 0u32;
+        for tree in trees.iter_mut() {
+            if tree.active {
+                active_trees += 1;
+                if let Some((aligned_va, base_phys)) = huge_2m {
+                    let pte = mmu_v2::make_pte_4k_kind(
+                        base_phys,
+                        false,
+                        Protection::ReadWriteAtomic,
+                        false,
+                        mmu_v2::PTE_KIND_PITCH,
+                    );
+                    if tree.write_pte_2m(aligned_va, pte) == HugeMapResult::Mapped {
+                        mapped_any = true;
+                        target_pdb = tree.root_phys;
+                        continue;
+                    }
+                }
+                if tree.map_page_4k(va, phys, false, Protection::ReadWriteAtomic, false) {
+                    mapped_any = true;
+                    target_pdb = tree.root_phys;
+                }
+            }
+        }
+        if !mapped_any {
+            return FaultMapResult::Cancel;
+        }
+        let pdb_phys = if active_trees == 1 { target_pdb } else { 0 };
+        FaultMapResult::Mapped { pdb_phys }
+    }
+}
+
+/// Services pending GV100 replayable MMU faults under `nv_rs_uvm_lock`.
+/// Returns the raw fault packet count serviced in this pass.
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_lock`; `pages_mapped_out` and `replays_out` are optional writable pointers.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
+    pages_mapped_out: *mut u32,
+    replays_out: *mut u32,
+    cancelled_gpu_id_out: *mut u32,
+    cancelled_inst_ptr_out: *mut u64,
+    cancelled_va_out: *mut u64,
+) -> u32 {
+    if !cancelled_gpu_id_out.is_null() {
+        ptr::write(cancelled_gpu_id_out, 0);
+    }
+    if !cancelled_inst_ptr_out.is_null() {
+        ptr::write(cancelled_inst_ptr_out, 0);
+    }
+    if !cancelled_va_out.is_null() {
+        ptr::write(cancelled_va_out, 0);
+    }
+    let mut mapper = ManagedFaultMapper;
+    if let Some((summary, cancelled_gpu_id)) = rmapi_node::service_replayable_faults(&mut mapper) {
+        if !pages_mapped_out.is_null() {
+            ptr::write(pages_mapped_out, summary.pages_mapped);
+        }
+        if !replays_out.is_null() {
+            ptr::write(
+                replays_out,
+                u32::from(
+                    summary.replay_issued != nv_rs_core::uvm::replayable_faults::ReplayType::None,
+                ),
+            );
+        }
+        if let Some(fatal) = summary.first_cancelled {
+            if !cancelled_gpu_id_out.is_null() {
+                ptr::write(cancelled_gpu_id_out, cancelled_gpu_id);
+            }
+            if !cancelled_inst_ptr_out.is_null() {
+                ptr::write(cancelled_inst_ptr_out, fatal.inst_ptr);
+            }
+            if !cancelled_va_out.is_null() {
+                ptr::write(cancelled_va_out, fatal.page_va);
+            }
+        }
+        summary.raw_fetched
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn nv_rs_uvm_file_size() -> usize {
+    mem::size_of::<UvmFile>()
+}
+
+#[no_mangle]
+pub extern "C" fn nv_rs_uvm_file_align() -> usize {
+    mem::align_of::<UvmFile>()
+}
+
+/// # Safety
+/// `file` is exclusive writable storage of `nv_rs_uvm_file_size()` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_file_init(file: *mut UvmFile) -> i32 {
+    if !valid(file) {
+        return EINVAL;
+    }
+    let src = ptr::addr_of!(EMPTY).cast::<mem::MaybeUninit<u8>>();
+    let dst = file.cast::<mem::MaybeUninit<u8>>();
+    for i in 0..mem::size_of::<UvmFile>() {
+        ptr::write_volatile(dst.add(i), ptr::read_volatile(src.add(i)));
+    }
+    0
+}
+
+/// Returns 0 and writes `size` for a known UVM ioctl, 1 for `UVM_DEINITIALIZE` (no copy),
+/// or `-ENOSYS` for an unknown command.
+///
+/// # Safety
+/// `size` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) -> i32 {
+    if size.is_null() {
+        return EINVAL;
+    }
+    if command == ioctl::UVM_DEINITIALIZE {
+        ptr::write(size, 0);
+        return 1;
+    }
+    match ioctl::route_of(command) {
+        Some(route) => {
+            ptr::write(size, route.size);
+            0
+        }
+        None => ENOSYS,
+    }
+}
+
+/// # Safety
+/// `file` was initialized; `block` holds `length` bytes; `mm_other` is either null or
+/// another initialized `UvmFile` distinct from `file`.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
+    file: *mut UvmFile,
+    command: u32,
+    block: *mut u8,
+    length: usize,
+    mm_same: bool,
+    mm_other: *mut UvmFile,
+) -> i32 {
+    if !valid(file) || (block.is_null() && length != 0) {
+        return EINVAL;
+    }
+    let slice = if length == 0 {
+        &mut []
+    } else {
+        slice::from_raw_parts_mut(block, length)
+    };
+    let other = if !mm_other.is_null() && valid(mm_other) && mm_other != file {
+        Some(&mut *mm_other)
+    } else {
+        None
+    };
+    let mut backend = KernelUvmBackend;
+    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+    let rc = match (&mut *file).ioctl(
+        &Environment::PROPRIETARY_BUILD,
+        &mut backend,
+        command,
+        slice,
+        mm_same,
+        other,
+    ) {
+        Ok(rc) => rc,
+        Err(_) => EOPNOTSUPP,
+    };
+    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+    rc
+}
+
+/// # Safety
+/// `offset` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_route_status_offset(command: u32, offset: *mut usize) -> i32 {
+    if offset.is_null() {
+        return EINVAL;
+    }
+    match ioctl::route_of(command) {
+        Some(route) => {
+            ptr::write(offset, route.status);
+            0
+        }
+        None => ENOSYS,
+    }
+}
+
+/// # Safety
+/// `file` was initialized; `vma` is the kernel `struct vm_area_struct *`.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
+    file: *mut UvmFile,
+    vma: *mut c_void,
+    start: u64,
+    end: u64,
+    offset: u64,
+    shared_rw: bool,
+    same_mm: bool,
+) -> i32 {
+    if !valid(file) || vma.is_null() {
+        return EINVAL;
+    }
+    *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = vma;
+    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+    let mut backend = KernelUvmBackend;
+    let desc = Vma {
+        start,
+        end,
+        offset,
+        shared_rw,
+        same_mm,
+    };
+    let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+        Ok(rc) => rc,
+        Err(_) => EOPNOTSUPP,
+    };
+    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+    *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = ptr::null_mut();
+    rc
+}
+
+/// # Safety
+/// `file` was initialized.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u64) {
+    if !valid(file) {
+        return;
+    }
+    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+    let mut backend = KernelUvmBackend;
+    (&mut *file).vma_closed(&mut backend, start);
+    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+}
+
+/// # Safety
+/// `file` was initialized.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_file_release(file: *mut UvmFile) {
+    if !valid(file) {
+        return;
+    }
+    let owner = file as usize;
+    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
+    let mut backend = KernelUvmBackend;
+    let _ = (&mut *file).release(&mut backend);
+    (&mut *ptr::addr_of_mut!(SEM_POOLS)).free_all_for_owner(owner);
+    free_managed_ranges_for_owner(owner);
+    *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+}
+
+/// Called under the UVM mutex by delayed work. Detached trees cannot be remapped.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_retry_retirement() -> bool {
+    let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+    let mut pending = false;
+    for tree in trees.iter_mut() {
+        if tree.pending_release && !tree.destroy() { pending = true; }
+    }
+    pending
+}
+
+/// Releases all dynamically allocated UVM kernel slabs on module unload.
+///
+/// # Safety
+/// Caller holds `nv_rs_uvm_lock` after deregistering `/dev/nvidia-rs-uvm` and stopping fault polling.
+#[no_mangle]
+pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
+    let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
+    for slot in ranges.iter_mut() {
+        free_managed_range_slot(slot);
+    }
+    ranges.clear_and_free();
+
+    (&mut *ptr::addr_of_mut!(SEM_POOLS)).destroy_all();
+
+    let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
+    for tree in trees.iter_mut() {
+        if tree.active || tree.pending_release {
+            tree.destroy();
+        } else {
+            tree.pages.clear_and_free();
+        }
+    }
+    trees.clear_and_free();
+}

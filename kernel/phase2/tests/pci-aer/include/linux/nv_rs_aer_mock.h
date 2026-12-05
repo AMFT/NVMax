@@ -41,6 +41,7 @@ typedef long ssize_t;
 #define PTR_ERR(p) ((int)(intptr_t)(p))
 #define ERR_PTR(e) ((void *)(intptr_t)(e))
 #define WARN_ON_ONCE(x) (!!(x))
+#define WARN(cond, fmt, ...) do { (void)(cond); (void)(fmt); } while (0)
 #define might_sleep() do {} while (0)
 #define GFP_KERNEL 0
 #define PAGE_SIZE 4096UL
@@ -413,6 +414,20 @@ static inline int dma_set_mask(struct device *d, u64 m)
 #define PCI_EXP_TYPE_ROOT_PORT 0x4
 #define PCI_EXP_TYPE_UPSTREAM 0x5
 #define PCI_EXP_TYPE_DOWNSTREAM 0x6
+#define PCI_EXT_CAP_ID(header) ((header) & 0x0000ffffU)
+#define PCI_EXT_CAP_VER(header) (((header) >> 16) & 0xfU)
+#define PCI_EXT_CAP_NEXT(header) (((header) >> 20) & 0xffcU)
+#define PCI_EXT_CAP_ID_ACS 0x000d
+#define PCI_EXT_CAP_ID_MCAST 0x0012
+#define PCI_ACS_CAP 0x04
+#define PCI_ACS_CTRL 0x06
+#define PCI_ACS_SV 0x0001
+#define PCI_ACS_TB 0x0002
+#define PCI_ACS_RR 0x0004
+#define PCI_ACS_CR 0x0008
+#define PCI_ACS_UF 0x0010
+#define PCI_ACS_EC 0x0020
+#define PCI_ACS_DT 0x0040
 #define IORESOURCE_IO 0x100
 #define IORESOURCE_MEM 0x200
 #define IORESOURCE_UNSET 0x20000000
@@ -497,6 +512,11 @@ struct pci_dev {
     int bar5_releases;
     void *bar0_backing;
     int region0_held;
+    /* 4 KiB config-space image for PCIe extended capabilities (>= 0x100) */
+    u8 *cfg_ext;
+    bool cfg_dead;          /* link down / D3cold: config reads return all-ones */
+    int cfg_ext_writes;     /* every attempted extended-config write (even on dead links) */
+    u16 cfg_ext_ro_off;     /* non-zero: word at this offset ignores writes (sticky bits) */
 };
 
 struct pci_device_id { u32 vendor, device, subvendor, subdevice, class, class_mask; };
@@ -586,17 +606,42 @@ static inline struct pci_host_bridge *pci_find_host_bridge(struct pci_bus *b)
 }
 static inline int pci_read_config_word(struct pci_dev *p, int pos, u16 *v)
 {
+    if (p->cfg_dead) {
+        *v = 0xffff;
+        return PCIBIOS_SUCCESSFUL;
+    }
+    if (pos >= 0x100 && pos <= 0xffe && p->cfg_ext) {
+        *v = (u16)(p->cfg_ext[pos] | ((u16)p->cfg_ext[pos + 1] << 8));
+        return PCIBIOS_SUCCESSFUL;
+    }
     *v = (pos == PCI_COMMAND) ? p->cfg_cmd : 0;
     return PCIBIOS_SUCCESSFUL;
 }
 static inline int pci_write_config_word(struct pci_dev *p, int pos, u16 v)
 {
-    if (pos == PCI_COMMAND)
+    if (pos >= 0x100 && pos <= 0xffe) {
+        p->cfg_ext_writes++;
+        if (!p->cfg_dead && p->cfg_ext && pos != p->cfg_ext_ro_off) {
+            p->cfg_ext[pos] = (u8)(v & 0xff);
+            p->cfg_ext[pos + 1] = (u8)(v >> 8);
+        }
+        return PCIBIOS_SUCCESSFUL;
+    }
+    if (pos == PCI_COMMAND && !p->cfg_dead)
         p->cfg_cmd = v;
     return PCIBIOS_SUCCESSFUL;
 }
 static inline int pci_read_config_dword(struct pci_dev *p, int pos, u32 *v)
 {
+    if (p->cfg_dead) {
+        *v = 0xffffffffu;
+        return PCIBIOS_SUCCESSFUL;
+    }
+    if (pos >= 0x100 && pos <= 0xffc && p->cfg_ext) {
+        *v = (u32)p->cfg_ext[pos] | ((u32)p->cfg_ext[pos + 1] << 8) |
+             ((u32)p->cfg_ext[pos + 2] << 16) | ((u32)p->cfg_ext[pos + 3] << 24);
+        return PCIBIOS_SUCCESSFUL;
+    }
     if (pos == PCI_BASE_ADDRESS_1)
         *v = p->cfg_bar1_lo;
     else if (pos == PCI_BASE_ADDRESS_2)
@@ -609,9 +654,37 @@ static inline int pci_read_config_dword(struct pci_dev *p, int pos, u32 *v)
 }
 static inline int pci_write_config_dword(struct pci_dev *p, int pos, u32 v)
 {
-    if (pos == PCI_BASE_ADDRESS_5)
+    if (pos >= 0x100 && pos <= 0xffc) {
+        p->cfg_ext_writes++;
+        if (!p->cfg_dead && p->cfg_ext && pos != p->cfg_ext_ro_off) {
+            p->cfg_ext[pos] = (u8)(v & 0xffU);
+            p->cfg_ext[pos + 1] = (u8)((v >> 8) & 0xffU);
+            p->cfg_ext[pos + 2] = (u8)((v >> 16) & 0xffU);
+            p->cfg_ext[pos + 3] = (u8)((v >> 24) & 0xffU);
+        }
+        return PCIBIOS_SUCCESSFUL;
+    }
+    if (pos == PCI_BASE_ADDRESS_5 && !p->cfg_dead)
         p->cfg_bar5 = v;
     return PCIBIOS_SUCCESSFUL;
+}
+static inline u16 pci_find_ext_capability(struct pci_dev *p, int cap)
+{
+    u16 pos = 0x100;
+    int hops = 0;
+
+    if (!p || p->cfg_dead || !p->cfg_ext)
+        return 0;
+    while (pos >= 0x100 && pos <= 0xffc && hops++ < 48) {
+        u32 hdr = 0;
+        if (pci_read_config_dword(p, pos, &hdr) != PCIBIOS_SUCCESSFUL ||
+            hdr == 0 || hdr == 0xffffffffU)
+            return 0;
+        if ((int)PCI_EXT_CAP_ID(hdr) == cap)
+            return pos;
+        pos = (u16)PCI_EXT_CAP_NEXT(hdr);
+    }
+    return 0;
 }
 static inline void pci_release_resource(struct pci_dev *p, int b)
 {

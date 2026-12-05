@@ -334,29 +334,47 @@ fn the_extracted_gm107_container_decodes_to_its_catalog() {
     // Complete GR programming window, stock capture lines 704737..=708959.
     struct BoundRecorder(BundleRecorder);
     impl Io for BoundRecorder {
-        fn write32(&mut self, reg: u32, value: u32) { self.0.write32(reg, value); }
+        fn write32(&mut self, reg: u32, value: u32) {
+            self.0.write32(reg, value);
+        }
         fn read32(&mut self, reg: u32) -> u32 {
             match reg {
                 gr_golden::GR_CUR_CTX => 0x801ff560,
                 gr_golden::FE_CTXSW_HALT_REG => 0x400,
-                0x418c6c => 1, 0x419c00 => 0x1a, 0x4064c0 => 0x80400280,
-                0x405800 => 0x0f8001bf, 0x41be08 => 4, 0x41980c => 0x10,
-                0x418800 => 0x7006863a, 0x41be10 => 0x0e3b8bc7, 0x408804 => 0x40,
+                0x418c6c => 1,
+                0x419c00 => 0x1a,
+                0x4064c0 => 0x80400280,
+                0x405800 => 0x0f8001bf,
+                0x41be08 => 4,
+                0x41980c => 0x10,
+                0x418800 => 0x7006863a,
+                0x41be10 => 0x0e3b8bc7,
+                0x408804 => 0x40,
                 gr_golden::PMC_ENABLE => 0xbc35f16d,
                 _ => self.0.read32(reg),
             }
         }
-        fn delay_us(&mut self, us: u32) { self.0.delay_us(us); }
+        fn delay_us(&mut self, us: u32) {
+            self.0.delay_us(us);
+        }
     }
     let mut bound = BoundRecorder(BundleRecorder::default());
     let buffers = gr_golden::GlobalCtxBuffers {
-        bundle_cb_va: 0x10001d000, bundle_cb_size: 0x3000,
-        pagepool_va: 0x1000a0000, attrib_cb_va: 0x100200000, attrib_cb_size: 1635840,
+        bundle_cb_va: 0x10001d000,
+        bundle_cb_size: 0x3000,
+        pagepool_va: 0x1000a0000,
+        attrib_cb_va: 0x100200000,
+        attrib_cb_size: 1635840,
     };
-    let partitions = nv_rs_core::gpu::legacy_activation::Gm107Partitions::new(31, [21, 10]).unwrap();
-    gr_golden::program_gm107_bound_context(&mut bound, 0x1ff560000, partitions, &buffers, &ctx).unwrap();
+    let partitions =
+        nv_rs_core::gpu::legacy_activation::Gm107Partitions::new(31, [21, 10]).unwrap();
+    gr_golden::program_gm107_bound_context(&mut bound, 0x1ff560000, partitions, &buffers, &ctx)
+        .unwrap();
     assert_eq!(bound.0.writes.len(), 3251 * 8);
-    assert_eq!(sha256(&bound.0.writes), "b13fb96d19911f8deb10271d735774c1ffca3395fbf10242f950e0cffce090fd");
+    assert_eq!(
+        sha256(&bound.0.writes),
+        "b13fb96d19911f8deb10271d735774c1ffca3395fbf10242f950e0cffce090fd"
+    );
     // The four regions a Falcon owner650 state of 1 selects.
     let images =
         Images::from_selected(&parsed, 0, Architecture::from_field_650(1).unwrap()).unwrap();

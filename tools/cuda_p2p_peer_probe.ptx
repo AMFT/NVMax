@@ -1,0 +1,87 @@
+//
+// CUDA PCIe peer-to-peer probe kernels.
+//
+// Two kernels, one direction each:
+//
+//   peer_fetch  reads from a *peer's* buffer and writes to a local buffer.
+//               A successful, content-correct run proves the local SM reached
+//               the peer's memory over the PCIe peer path. There is no host
+//               staging path inside a kernel, so this is the only test in the
+//               probe that proves peer DMA rather than proving that a copy
+//               engine was allowed to route around one.
+//
+//   peer_store  writes into a *peer's* buffer from a local buffer. The other
+//               direction, and the one an inference worker actually needs.
+//
+// The source is architecture neutral. It is compiled with ptxas to a cubin for
+// the exact compute capability of the card under test (sm_50 for the T620's
+// Tesla M10 dies, sm_61 for its Tesla P40s) because the T620's PTX JIT is
+// broken: the stock driver returns CUDA_ERROR_INVALID_PTX for every target
+// and libnvidia-ptxjitcompiler.so segfaults.
+//
+// Build: tools/build_p2p_probe_cubin.sh sm_50
+//
+// Only plain ld.global/st.global are used. There is no sm_70-only instruction
+// here, so the same text assembles for every architecture this fleet has.
+//
+.version 6.0
+.target sm_50
+.address_size 64
+
+.visible .entry peer_fetch(
+    .param .u64 peer_src_ptr,
+    .param .u64 local_dst_ptr,
+    .param .u32 count,
+    .param .u32 xor_val
+) {
+    .reg .u32 %r<9>;
+    .reg .u64 %rd<8>;
+    .reg .pred %p<2>;
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    ld.param.u32 %r5, [count];
+    setp.ge.u32 %p1, %r4, %r5;
+    @%p1 bra DONE_FETCH;
+    ld.param.u64 %rd1, [peer_src_ptr];
+    ld.param.u64 %rd2, [local_dst_ptr];
+    ld.param.u32 %r6, [xor_val];
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.u32 %r7, [%rd4];
+    xor.b32 %r8, %r7, %r6;
+    st.global.u32 [%rd5], %r8;
+DONE_FETCH:
+    ret;
+}
+
+.visible .entry peer_store(
+    .param .u64 local_src_ptr,
+    .param .u64 peer_dst_ptr,
+    .param .u32 count,
+    .param .u32 xor_val
+) {
+    .reg .u32 %r<9>;
+    .reg .u64 %rd<8>;
+    .reg .pred %p<2>;
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    ld.param.u32 %r5, [count];
+    setp.ge.u32 %p1, %r4, %r5;
+    @%p1 bra DONE_STORE;
+    ld.param.u64 %rd1, [local_src_ptr];
+    ld.param.u64 %rd2, [peer_dst_ptr];
+    ld.param.u32 %r6, [xor_val];
+    mul.wide.u32 %rd3, %r4, 4;
+    add.u64 %rd4, %rd1, %rd3;
+    add.u64 %rd5, %rd2, %rd3;
+    ld.global.u32 %r7, [%rd4];
+    xor.b32 %r8, %r7, %r6;
+    st.global.u32 [%rd5], %r8;
+DONE_STORE:
+    ret;
+}

@@ -1,0 +1,25 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Local {uint data[];};
+layout(set=0,binding=1,std430) writeonly buffer Witness {uint result[];};
+layout(push_constant) uniform Challenge {uint nonce;};
+shared float partial[64];
+void main() {
+    uint row=gl_WorkGroupID.x, lane=gl_LocalInvocationID.x;
+    uint offset=row*2048u, weights=gl_NumWorkGroups.x*2048u;
+    // Leave a guard word on each side of the per-row witnesses and scalar.
+    uint outbase=1u+row*2051u;
+    float sum=0.0;
+    for(uint i=lane; i<2048; i+=64u) {
+        uint bits=data[offset+i];
+        result[outbase+i]=bits^(nonce+(offset+i)*0x9e3779b9u);
+        sum+=uintBitsToFloat(bits)*uintBitsToFloat(data[weights+offset+i]);
+    }
+    partial[lane]=sum;
+    barrier();
+    for(uint stride=32u;stride>0u;stride>>=1) {
+        if(lane<stride) partial[lane]+=partial[lane+stride];
+        barrier();
+    }
+    if(lane==0u) result[outbase+2048u]=floatBitsToUint(partial[0]);
+}

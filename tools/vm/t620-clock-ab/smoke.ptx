@@ -1,0 +1,14 @@
+.version 6.0
+.target sm_50
+.address_size 64
+.visible .entry write_pattern(.param .u64 addr)
+{
+    .reg .u64 %dst;
+    .reg .u32 %i, %v;
+    ld.param.u64 %dst,[addr];
+    mov.u32 %i,%tid.x;
+    mad.lo.u32 %v,%i,17,103;
+    mad.wide.u32 %dst,%i,4,%dst;
+    st.global.u32 [%dst],%v;
+    ret;
+}

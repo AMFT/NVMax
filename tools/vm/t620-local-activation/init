@@ -1,0 +1,147 @@
+#!/bin/busybox sh
+B=/bin/busybox
+end() {
+    echo "NVR|END|$1"
+    "$B" poweroff -f
+    while :; do "$B" sleep 5; done
+}
+bad() {
+    echo "NVR|FAIL|$1"
+    "$B" dmesg | "$B" tail -80
+    end failed
+}
+"$B" mount -t proc proc /proc || bad proc
+"$B" mount -t sysfs sysfs /sys || bad sysfs
+"$B" mount -t devtmpfs devtmpfs /dev || bad devtmpfs
+exec </dev/console >/dev/console 2>&1
+"$B" mount -t tmpfs -o mode=1777 tmpfs /tmp || bad tmp
+echo 1 > /proc/sys/kernel/printk
+case "$("$B" cat /proc/cmdline)" in *'m10count=2'*) count=2;; *'m10count=1'*) count=1;; *'m10count=0'*) count=0;; *) bad expected_count;; esac
+variant=$("$B" cat /etc/variant)
+[ "$variant" = candidate ] || bad variant
+echo "NVR|VARIANT|$variant"
+export VK_DRIVER_FILES=/etc/nvidia_icd.json
+export VK_LOADER_DEBUG=error,warn
+export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
+export __GL_SHADER_DISK_CACHE=0
+export HOME=/tmp
+export XDG_RUNTIME_DIR=/tmp
+/helper tester --selftest || bad binary
+if [ -e /matrix ]; then /helper matrix --selftest || bad matrix_binary; fi
+"$B" sha256sum -c /etc/local-sha256 || bad input_hashes
+/ldchecked || bad cuda_dependencies
+/helper egl-activation --selftest || bad egl_binary
+seen=0
+for id in /sys/bus/pci/devices/*; do
+    [ "$("$B" cat "$id/vendor")" = 0x10de ] || continue
+    [ "$("$B" cat "$id/device")" = 0x13bd ] || bad unexpected_gpu
+    case "${id##*/}" in 0000:01:00.0|0000:02:00.0) ;; *) bad unexpected_bdf;; esac
+    seen=$((seen+1))
+done
+[ "$seen" = "$count" ] || bad count
+a=0000:01:00.0
+b=0000:02:00.0
+set -- "$a"
+if [ "$count" = 2 ]; then [ -f /etc/linear-pair ] || bad pair_image; set -- "$a" "$b"; fi
+if [ "$count" = 1 ]; then [ ! -f /etc/linear-pair ] || bad single_image; fi
+load_provider() {
+    "$B" insmod /modules/nvidia_rs.ko m10_peer_helper_only=1 || bad provider_load
+    case "$("$B" cat /sys/module/nvidia_rs/parameters/m10_peer_helper_only)" in
+        Y|1) ;; *) bad provider_mode;;
+    esac
+    echo "NVR|PROVIDER|nvidia_rs|helper-only"
+}
+if [ "$count" = 0 ]; then
+    /helper icd-empty || bad ICD
+    if [ -f /modules/nvidia_rs.ko ]; then
+        load_provider
+        "$B" rmmod nvidia_rs || bad provider_unload
+    fi
+    end userspace_control_passed
+fi
+
+while read -r mod; do
+    case "$mod" in
+        nvidia_rs.ko) load_provider;;
+        nvidia-drm.ko)
+            if [ "$variant" = candidate ]; then "$B" insmod "/modules/$mod" modeset=1 fbdev=0 m10_peer_dmabuf=1 || bad drm_candidate;
+            else "$B" insmod "/modules/$mod" modeset=1 fbdev=0 || bad drm_stock; fi;;
+        *) "$B" insmod "/modules/$mod" || bad "$mod";;
+    esac
+done < /etc/modules
+for addr do
+    [ "$("$B" readlink -f "/sys/bus/pci/devices/$addr/driver")" = /sys/bus/pci/drivers/nvidia ] || bad binding
+done
+[ "$("$B" cat /sys/module/nvidia/version)" = 580.178.04 ] || bad driver_version
+[ "$("$B" cat /sys/module/nvidia_drm/parameters/modeset)" = Y ] || bad modeset
+[ "$("$B" cat /sys/module/nvidia_drm/parameters/fbdev)" = N ] || bad fbdev
+peer=/sys/module/nvidia_drm/parameters/m10_peer_dmabuf
+if [ "$variant" = candidate ]; then
+    case "$("$B" cat "$peer")" in 1|Y) ;; *) bad candidate_setting;; esac
+else [ ! -e "$peer" ] || bad stock_setting; fi
+if [ -f /modules/nvidia_rs.ko ]; then
+    [ -L /sys/module/nvidia_rs/holders/nvidia_drm ] || bad provider_dependency
+    echo "NVR|HOLDER|nvidia_rs|nvidia_drm"
+fi
+echo "NVR|DRIVER|580.178.04|$variant"
+make_node() {
+    if [ ! -c "$1" ]; then "$B" mknod "$1" c "$2" "$3" || bad node; fi
+    "$B" chmod 666 "$1" || bad chmod
+    "$B" mkdir -p /dev/char
+    "$B" ln -snf "../${1##*/}" "/dev/char/$2:$3" || bad char_link
+}
+major=$("$B" awk '$2=="nvidiactl"{print $1; exit}' /proc/devices)
+[ -n "$major" ] || bad nvidia_major
+make_node /dev/nvidiactl "$major" 255
+make_node /dev/nvidia0 "$major" 0
+if [ "$count" = 2 ]; then make_node /dev/nvidia1 "$major" 1; fi
+
+make_node /dev/nvidia-modeset "$major" 254
+uvm=$("$B" awk '$2=="nvidia-uvm"{print $1}' /proc/devices)
+if [ -n "$uvm" ]; then make_node /dev/nvidia-uvm "$uvm" 0; fi
+for f in /dev/dri/card* /dev/dri/renderD*; do [ ! -c "$f" ] || "$B" chmod 666 "$f" || bad drm_chmod; done
+/helper icd || bad ICD
+
+selected=0000:01:00.0
+uuid=GPU-a88b69a2-31a9-0f98-ac83-3531befff761
+"$B" grep -qF "$uuid" "/proc/driver/nvidia/gpus/$selected/information" || bad gpu_uuid
+export CUDA_VISIBLE_DEVICES="$uuid"
+echo "NVR|LOCAL_ID|$selected|$uuid"
+other=--local-only
+if [ "$count" = 2 ]; then
+    other=$b
+    uuid_b=GPU-8dffaa6e-8d30-b505-16eb-dbcefbb10dd2
+    "$B" grep -qF "$uuid_b" "/proc/driver/nvidia/gpus/$b/information" || bad recipient_uuid
+    echo "NVR|LOCAL_ID|$b|$uuid_b"
+fi
+run_local() {
+    name=$1
+    shift
+    mark=$("$B" dmesg | "$B" wc -l)
+    /thermguard "$a" "$other" /helper "$@" > /tmp/local-output 2>&1
+    rc=$?
+    "$B" cat /tmp/local-output
+    echo "NVR|LOCAL_CASE|$name|$rc"
+    "$B" dmesg | "$B" tail -n "+$((mark+1))" | "$B" grep 'nv_rs peer' || true
+    "$B" grep -qE '^NVR\|(GUARD|SENSOR_ERROR)\|' /tmp/local-output && bad safety_guard
+    "$B" dmesg | "$B" grep -qE 'NVRM: Xid|BUG:|Kernel panic|Oops:|WARNING: CPU:|AER:.*(Uncorrected|Fatal)' && bad driver_fault
+    return "$rc"
+}
+if [ "$count" = 2 ]; then
+    case "$("$B" cat /proc/cmdline)" in
+        *'linear_order=forward'*) src=$a; dst=$b;;
+        *'linear_order=reverse'*) src=$b; dst=$a;;
+        *) bad linear_order;;
+    esac
+    run_local donor-local egl-activation --linear-write-local /activation.bin "$src" || bad donor_local
+    run_local recipient-local egl-activation --linear-local /activation.bin "$dst" || bad recipient_local
+    run_local cpu-peer egl-activation --linear-read-peer /activation.bin "$src" "$dst" || bad cpu_peer
+    run_local gpu-peer egl-activation --linear-write-peer /activation.bin "$src" "$dst" || bad gpu_peer
+    end linear_pair_recorded
+fi
+run_local receiver stream /stream.spv /reference.bin || bad receiver
+run_local linear-read egl-activation --linear-local /activation.bin "$selected" || bad linear_read
+run_local linear-producer egl-activation --linear-write-local /activation.bin "$selected"
+case "$?" in 0) outcome=verified;; 77) outcome=unavailable;; *) bad linear_producer;; esac
+echo "NVR|LOCAL_PRODUCER|$outcome"
+end local_checks_recorded

@@ -1,0 +1,12 @@
+#version 450
+layout(local_size_x = 8) in;
+layout(set = 0, binding = 0, std430) readonly buffer Weights { int w[]; } weights;
+layout(set = 0, binding = 1, std430) writeonly buffer Witness { int y[]; } result;
+layout(push_constant) uniform InputVector { int x[8]; } input_vector;
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    int sum = 0;
+    for (uint col = 0; col < 8; ++col)
+        sum += weights.w[row * 8 + col] * input_vector.x[col];
+    result.y[row] = sum;
+}

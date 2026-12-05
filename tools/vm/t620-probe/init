@@ -1,0 +1,104 @@
+#!/bin/busybox sh
+export PATH=/bin
+B=/bin/busybox
+log() { echo "NVG1|$*"; }
+stop() {
+    log "END|$1"
+    "$B" sync
+    "$B" poweroff -f
+    while :; do "$B" sleep 5; done
+}
+bad() {
+    log "FAIL|$1"
+    "$B" dmesg | "$B" tail -60
+    if [ -d /sys/module/nvidia_rs ]; then "$B" rmmod nvidia_rs; fi
+    stop failed
+}
+"$B" mount -t proc proc /proc || bad proc
+"$B" mount -t sysfs sysfs /sys || bad sysfs
+"$B" mount -t devtmpfs devtmpfs /dev || bad devtmpfs
+kernel=$("$B" uname -r)
+log "BOOT|$kernel"
+[ "$kernel" = '7.0.14-26-pve' ] || bad wrong_kernel
+count=0
+targets=
+for path in /sys/bus/pci/devices/*; do
+    [ "$("$B" cat "$path/vendor")" = 0x10de ] || continue
+    bdf=${path##*/}
+    id=$("$B" cat "$path/device")
+    class=$("$B" cat "$path/class")
+    parent=$("$B" dirname "$("$B" readlink -f "$path")")
+    port=${parent##*/}
+    log "GPU|$bdf|$id|$class|$port"
+    [ "$id" = 0x13bd ] && [ "$class" = 0x030000 ] || bad unexpected_pci_function
+    [ ! -L "$path/driver" ] || bad already_bound
+    # Linux PCI resource metadata only. Never open resourceN or config.
+    n=0
+    while read -r first last flags; do
+        [ "$n" -lt 6 ] || break
+        log "BAR|$bdf|$n|$first|$last|$flags"
+        n=$((n+1))
+    done < "$path/resource"
+    count=$((count+1))
+    targets="${targets:+$targets,}$bdf"
+done
+expected=$("$B" cat /etc/count)
+[ "$count" = "$expected" ] || bad guest_device_count
+if [ ! -e /module.ko ]; then
+    [ "$count" = 0 ] || bad missing_module
+    stop boot_only
+fi
+# Empty target in the no-device control. Never open CUDA/RMAPI nodes.
+chip=$("$B" cat /etc/chip)
+capacity=$("$B" cat /etc/capacity)
+set --
+if [ "$capacity" = 1 ]; then set -- m10_measure_vram=1; fi
+"$B" insmod /module.ko "$@" "pci_target=$targets" m10_probe_only=1 "m10_read_chip_id=$chip" runtime_engines=0 hardware_inventory=0 bringup=0 bringup_bar1=0 live_pci_irq=0 enable_resizable_bar=0 nvlink=0 v100_hbm_ndiv=0 v100_p0_gpc_ndiv=0 v100_p0_volt_uv=0 unlock_ada_tensor=0 force_p2p=0 dyn_bar1_p2p=0 disable_ecc=0 unpriv_profiling=0 run_selftest=0 || bad module_load
+[ -d /sys/module/nvidia_rs ] || bad missing_loaded_module
+probe=$("$B" cat /sys/module/nvidia_rs/parameters/m10_probe_only)
+runtime=$("$B" cat /sys/module/nvidia_rs/parameters/runtime_engines)
+pci=$("$B" cat /sys/module/nvidia_rs/parameters/pci_target)
+read_id=$("$B" cat /sys/module/nvidia_rs/parameters/m10_read_chip_id)
+[ "$probe" = Y ] && [ "$runtime" = N ] && [ "$pci" = "$targets" ] || bad mode_readback
+if [ "$chip" = 1 ]; then [ "$read_id" = Y ] || bad chip_mode; else [ "$read_id" = N ] || bad chip_mode; fi
+log "MODE|m10_probe_only=$probe runtime_engines=$runtime m10_read_chip_id=$read_id pci_target=$pci"
+if [ "$capacity" = 1 ]; then
+    [ "$("$B" cat /sys/module/nvidia_rs/parameters/m10_measure_vram)" = Y ] || bad capacity_mode
+fi
+log "MODULE|loaded"
+for path in /sys/bus/pci/devices/*; do
+    [ "$("$B" cat "$path/vendor")" = 0x10de ] || continue
+    [ "$("$B" readlink -f "$path/driver")" = /sys/bus/pci/drivers/nvidia_rs ] || bad probe_did_not_bind
+    bdf=${path##*/}
+    log "BOUND|$bdf|nvidia_rs"
+    marker=$("$B" cat "$path/m10_probe_status") || bad missing_driver_marker
+    case "$marker" in
+        "mode=inventory-only vendor=10de device=13bd "*) ;;
+        *) bad unexpected_driver_mode ;;
+    esac
+    log "MARKER|$bdf|$marker"
+    caps=$("$B" cat "$path/m10_pcie_caps") || bad failed_pcie_capabilities
+    log "CAPS|$bdf|$caps"
+    if [ "$chip" = 1 ]; then
+        boot=$("$B" cat "$path/m10_chip_id") || bad guarded_chip_id_failed
+        log "CHIP|$bdf|$boot"
+    fi
+    if [ "$capacity" = 1 ]; then
+        memory=$("$B" cat "$path/m10_vram_capacity") || bad capacity_read
+        log "VRAM|$bdf|$memory"
+    fi
+done
+"$B" rmmod nvidia_rs || bad module_unload
+[ ! -d /sys/module/nvidia_rs ] || bad module_still_loaded
+for path in /sys/bus/pci/devices/*; do
+    [ "$("$B" cat "$path/vendor")" = 0x10de ] || continue
+    [ ! -L "$path/driver" ] || bad driver_still_bound
+    log "RELEASED|${path##*/}"
+done
+# Taint bits from out-of-tree/unsigned module are expected. Warn/oops are not.
+taint=$("$B" cat /proc/sys/kernel/tainted)
+log "TAINT|$taint"
+[ $((taint & (128+512))) = 0 ] || bad guest_kernel_warn_or_oops
+log "MODULE|unloaded"
+if [ "$count" = 0 ]; then stop no_device_module_control; fi
+stop probe_passed

@@ -1,0 +1,185 @@
+#!/bin/busybox sh
+B=/bin/busybox
+end() {
+    echo "NVR|END|$1"
+    "$B" poweroff -f
+    while :; do "$B" sleep 5; done
+}
+bad() {
+    echo "NVR|FAIL|$1"
+    "$B" dmesg | "$B" tail -80
+    end failed
+}
+"$B" mount -t proc proc /proc || bad proc
+"$B" mount -t sysfs sysfs /sys || bad sysfs
+"$B" mount -t devtmpfs devtmpfs /dev || bad devtmpfs
+exec </dev/console >/dev/console 2>&1
+"$B" mount -t tmpfs -o mode=1777 tmpfs /tmp || bad tmp
+echo 1 > /proc/sys/kernel/printk
+case "$("$B" cat /proc/cmdline)" in *'m10count=2'*) count=2;; *'m10count=0'*) count=0;; *) bad expected_count;; esac
+variant=$("$B" cat /etc/variant)
+case "$variant" in stock|candidate) ;; *) bad variant;; esac
+echo "NVR|VARIANT|$variant"
+export VK_DRIVER_FILES=/etc/nvidia_icd.json
+export VK_LOADER_DEBUG=error,warn
+export LD_LIBRARY_PATH=/lib/x86_64-linux-gnu
+export __GL_SHADER_DISK_CACHE=0
+export HOME=/tmp
+export XDG_RUNTIME_DIR=/tmp
+/helper tester --selftest || bad binary
+if [ -e /matrix ]; then /helper matrix --selftest || bad matrix_binary; fi
+if [ -e /stream ]; then /helper stream --selftest || bad stream_binary; fi
+if [ -x /egl-activation ]; then /helper egl-activation --selftest || bad egl_binary; fi
+seen=0
+for id in /sys/bus/pci/devices/*; do
+    [ "$("$B" cat "$id/vendor")" = 0x10de ] || continue
+    [ "$("$B" cat "$id/device")" = 0x13bd ] || bad unexpected_gpu
+    case "${id##*/}" in 0000:01:00.0|0000:02:00.0) ;; *) bad unexpected_bdf;; esac
+    seen=$((seen+1))
+done
+[ "$seen" = "$count" ] || bad count
+load_provider() {
+    "$B" insmod /modules/nvidia_rs.ko m10_peer_helper_only=1 || bad provider_load
+    case "$("$B" cat /sys/module/nvidia_rs/parameters/m10_peer_helper_only)" in
+        Y|1) ;; *) bad provider_mode;;
+    esac
+    echo "NVR|PROVIDER|nvidia_rs|helper-only"
+}
+if [ "$count" = 0 ]; then
+    /helper icd-empty || bad ICD
+    if [ -f /modules/nvidia_rs.ko ]; then
+        load_provider
+        "$B" rmmod nvidia_rs || bad provider_unload
+    fi
+    end userspace_control_passed
+fi
+
+while read -r mod; do
+    case "$mod" in
+        nvidia_rs.ko) load_provider;;
+        nvidia-drm.ko)
+            if [ "$variant" = candidate ]; then "$B" insmod "/modules/$mod" modeset=1 fbdev=0 m10_peer_dmabuf=1 || bad drm_candidate;
+            else "$B" insmod "/modules/$mod" modeset=1 fbdev=0 || bad drm_stock; fi;;
+        *) "$B" insmod "/modules/$mod" || bad "$mod";;
+    esac
+done < /etc/modules
+for addr in 0000:01:00.0 0000:02:00.0; do
+    [ "$("$B" readlink -f "/sys/bus/pci/devices/$addr/driver")" = /sys/bus/pci/drivers/nvidia ] || bad binding
+done
+[ "$("$B" cat /sys/module/nvidia/version)" = 580.178.04 ] || bad driver_version
+[ "$("$B" cat /sys/module/nvidia_drm/parameters/modeset)" = Y ] || bad modeset
+[ "$("$B" cat /sys/module/nvidia_drm/parameters/fbdev)" = N ] || bad fbdev
+peer=/sys/module/nvidia_drm/parameters/m10_peer_dmabuf
+if [ "$variant" = candidate ]; then
+    case "$("$B" cat "$peer")" in 1|Y) ;; *) bad candidate_setting;; esac
+else [ ! -e "$peer" ] || bad stock_setting; fi
+if [ -f /modules/nvidia_rs.ko ]; then
+    [ -L /sys/module/nvidia_rs/holders/nvidia_drm ] || bad provider_dependency
+    echo "NVR|HOLDER|nvidia_rs|nvidia_drm"
+fi
+echo "NVR|DRIVER|580.178.04|$variant"
+make_node() {
+    if [ ! -c "$1" ]; then "$B" mknod "$1" c "$2" "$3" || bad node; fi
+    "$B" chmod 666 "$1" || bad chmod
+    "$B" mkdir -p /dev/char
+    "$B" ln -snf "../${1##*/}" "/dev/char/$2:$3" || bad char_link
+}
+major=$("$B" awk '$2=="nvidiactl"{print $1; exit}' /proc/devices)
+[ -n "$major" ] || bad nvidia_major
+make_node /dev/nvidiactl "$major" 255
+make_node /dev/nvidia0 "$major" 0
+make_node /dev/nvidia1 "$major" 1
+make_node /dev/nvidia-modeset "$major" 254
+uvm=$("$B" awk '$2=="nvidia-uvm"{print $1}' /proc/devices)
+if [ -n "$uvm" ]; then make_node /dev/nvidia-uvm "$uvm" 0; fi
+for f in /dev/dri/card* /dev/dri/renderD*; do [ ! -c "$f" ] || "$B" chmod 666 "$f" || bad drm_chmod; done
+/helper icd || bad ICD
+for addr in 0000:01:00.0 0000:02:00.0; do
+    dev="/sys/bus/pci/devices/$addr"
+    bar1=$("$B" sed -n '2p' "$dev/resource")
+    mask=$("$B" cat "$dev/dma_mask_bits" 2>/dev/null)
+    echo "NVR|PCI|$addr|bar1=$bar1|dma_mask_bits=$mask"
+done
+run_case() {
+    echo "NVR|START|$1"
+    "$B" timeout 20 /helper tester /read.spv "$2" "$3" "$4" > /tmp/output 2>&1
+    rc=$?
+    "$B" cat /tmp/output
+    if [ "$rc" != 0 ]; then
+        # Capture one file trace on native failure, and one DRM trace for each
+        # distinct external condition. The first invocation supplies case status.
+        case "$1" in
+            native-a) filter=file;;
+            dmabuf-aa|dmabuf-ab|dmabuf-ba) filter=openat,ioctl;;
+            *) filter=;;
+        esac
+        if [ -n "$filter" ]; then
+            echo "NVR|DIAG|$1"
+            VK_LOADER_DEBUG=error,warn,driver "$B" timeout 6 /strace -f -e trace="$filter" -s 96 -o /tmp/lookup \
+                /helper tester /read.spv "$2" "$3" "$4" > /tmp/diag 2>&1
+            "$B" tail -12 /tmp/diag
+            "$B" grep -E 'DRM_IOCTL|/dev/dri|EACCES|EPERM|ENOTTY|EINVAL|ENODEV|ENXIO|ENOENT' /tmp/lookup | "$B" grep -v 'glibc-hwcaps' | "$B" tail -24
+        fi
+    fi
+    echo "NVR|CASE|$1|$rc"
+    return "$rc"
+}
+a=0000:01:00.0
+b=0000:02:00.0
+local_ok=1
+run_case native-a "$a" "$a" native || local_ok=0
+run_case native-b "$b" "$b" native || local_ok=0
+[ "$local_ok" = 1 ] || bad local_control
+run_case dmabuf-aa "$a" "$a" dmabuf
+run_case dmabuf-bb "$b" "$b" dmabuf
+run_case dmabuf-ab "$a" "$b" dmabuf
+run_case dmabuf-ba "$b" "$a" dmabuf
+if [ -e /matrix ]; then
+    for owner in "$a" "$b"; do
+        if [ "$owner" = "$a" ]; then reader="$b"; else reader="$a"; fi
+        set -- /matvec.spv "$owner" "$reader" matvec
+        if [ -f /weights.bin ]; then set -- "$@" /weights.bin; fi
+        "$B" timeout 24 /helper matrix "$@" > /tmp/matrix-output 2>&1
+        rc=$?
+        "$B" cat /tmp/matrix-output
+        echo "NVR|MATVEC|$owner|$reader|$rc"
+        [ "$rc" = 0 ] || bad matvec
+    done
+fi
+if [ -x /egl-activation ]; then
+    # Keep both sensors under observation, including the same-device control.
+    run_egl() {
+        mode="$1"; owner="$2"; reader="$3"
+        set -- /activation.bin "$owner" "$reader"
+        if [ "$mode" = mailbox ]; then set -- "$@" --mailbox; fi
+        /thermguard "$a" "$b" /helper egl-activation "$@" > /tmp/egl-output 2>&1
+        rc=$?
+        "$B" cat /tmp/egl-output
+        "$B" grep -qE '^NVR\|(GUARD|SENSOR_ERROR)\|' /tmp/egl-output && bad egl_guard
+        echo "NVR|EGL_ACTIVATION|$mode|$owner|$reader|$rc"
+    }
+    for mode in mailbox export; do
+        run_egl "$mode" "$a" "$a"
+        run_egl "$mode" "$a" "$b"
+        run_egl "$mode" "$b" "$a"
+    done
+fi
+if [ -e /stream ]; then
+    stream_mode=$("$B" cat /etc/stream-mode) || bad stream_mode
+    if [ -f /etc/activation-timing ]; then export M10_ACTIVATION_TIMESTAMPS=1; fi
+    case "$stream_mode" in bandwidth) event=BANDWIDTH;; peer-write) event=PEERWRITE;; activation) event=ACTIVATION;; *) bad stream_mode;; esac
+    for owner in "$a" "$b"; do
+        if [ "$owner" = "$a" ]; then reader="$b"; else reader="$a"; fi
+        set -- /stream.spv "$owner" "$reader" "$stream_mode"
+        if [ "$stream_mode" = activation ]; then set -- "$@" /activation.bin; fi
+        /thermguard "$owner" "$reader" /helper stream "$@" > /tmp/stream-output 2>&1
+        rc=$?
+        "$B" cat /tmp/stream-output
+        echo "NVR|$event|$owner|$reader|$rc"
+        [ "$rc" = 0 ] || bad "$stream_mode"
+    done
+fi
+"$B" dmesg | "$B" grep -E 'nv_rs peer provider:|nv_rs peer:|m10.peer|M10.peer|NVRM: Xid|dma.buf|p2p|P2P' | "$B" tail -60
+taint=$("$B" cat /proc/sys/kernel/tainted)
+[ $((taint & (128+512))) = 0 ] || bad kernel_error
+end cases_recorded

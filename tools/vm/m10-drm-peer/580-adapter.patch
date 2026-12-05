@@ -1,0 +1,59 @@
+--- a/nvidia-drm/nvidia-drm-gem-nvkms-memory.c
++++ b/nvidia-drm/nvidia-drm-gem-nvkms-memory.c
+@@ -645,4 +645,6 @@
+ }
+ #endif /* NV_DRM_DRIVER_HAS_DUMB_DESTROY */
+
++#include "nv-rs-m10-peer.inc"
++
+ #endif
+--- a/nvidia-drm/nvidia-drm-gem-nvkms-memory.h
++++ b/nvidia-drm/nvidia-drm-gem-nvkms-memory.h
+@@ -86,6 +86,10 @@
+     return to_nv_nvkms_memory(nv_gem);
+ }
+
++bool nv_rs_m10_owns_export(const struct dma_buf *buf);
++struct dma_buf *nv_rs_m10_prime_export(struct drm_gem_object *gem, int flags);
++struct drm_gem_object *nv_rs_import_m10_object(struct drm_device *dev, struct dma_buf *buf);
++
+ int nv_drm_dumb_create(
+     struct drm_file *file_priv,
+     struct drm_device *dev, struct drm_mode_create_dumb *args);
+--- a/nvidia-drm/nvidia-drm-gem.c
++++ b/nvidia-drm/nvidia-drm-gem.c
+@@ -100,7 +100,7 @@
+     .get_sg_table = nv_drm_gem_prime_get_sg_table,
+
+ #if !defined(NV_DRM_DRIVER_HAS_GEM_PRIME_CALLBACKS)
+-    .export  = drm_gem_prime_export,
++    .export  = nv_rs_m10_prime_export,
+ #if defined(NV_DRM_GEM_OBJECT_VMAP_HAS_MAP_ARG)
+     .vmap    = nv_drm_gem_vmap,
+     .vunmap  = nv_drm_gem_vunmap,
+@@ -153,6 +153,14 @@
+
+     if (dma_buf->owner == dev->driver->fops->owner) {
+         nv_gem_src = to_nv_gem_object(dma_buf->priv);
++
++        if (nv_rs_m10_owns_export(dma_buf)) {
++            if (nv_gem_src->base.dev == dev) {
++                drm_gem_object_get(&nv_gem_src->base);
++                return &nv_gem_src->base;
++            }
++            return nv_rs_import_m10_object(dev, dma_buf);
++        }
+
+         if (nv_gem_src->base.dev != dev &&
+             nv_gem_src->ops->prime_dup != NULL) {
+--- a/nvidia-drm/nvidia-drm-gem-dma-buf.c
++++ b/nvidia-drm/nvidia-drm-gem-dma-buf.c
+@@ -144,7 +144,7 @@
+
+     if ((nv_dma_buf =
+             nv_drm_calloc(1, sizeof(*nv_dma_buf))) == NULL) {
+-        return NULL;
++        return ERR_PTR(-ENOMEM);
+     }
+
+     // dma_buf->size must be a multiple of PAGE_SIZE

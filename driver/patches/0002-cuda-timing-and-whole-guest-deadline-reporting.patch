@@ -1,0 +1,94 @@
+diff --git a/tests/hardware/native_hello.rs b/tests/hardware/native_hello.rs
+index e9b82fe..d1f0698 100644
+--- a/tests/hardware/native_hello.rs
++++ b/tests/hardware/native_hello.rs
+@@ -43,14 +43,21 @@ fn trace_enabled() -> bool {
+         std::env::var_os("NV_RS_TRACE_CUDA_CALLS").as_deref() == Some(std::ffi::OsStr::new("1"))
+     })
+ }
++fn trace_elapsed_us() -> u128 {
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    START.get_or_init(std::time::Instant::now).elapsed().as_micros()
++}
++
+ fn cuda_call(name: &str, operation: impl FnOnce() -> c_int) -> c_int {
+     let trace = trace_enabled();
+     if trace {
++        eprintln!("cuda timing enter {name} elapsed_us={}", trace_elapsed_us());
+         eprintln!("cuda enter {name}");
+     }
+     let status = operation();
+     if trace {
+         eprintln!("cuda return {name} status={status}");
++        eprintln!("cuda timing return {name} elapsed_us={}", trace_elapsed_us());
+     }
+     status
+ }
+diff --git a/tools/vm/report_cuda_timing.py b/tools/vm/report_cuda_timing.py
+new file mode 100644
+index 0000000..8194068
+--- /dev/null
++++ b/tools/vm/report_cuda_timing.py
+@@ -0,0 +1,50 @@
++"""Compare a single trial's guest deadline and its native-hello API markers."""
++import argparse
++import json
++import re
++from pathlib import Path
++
++TIMED = re.compile(r"cuda timing (enter|return) (\w+) elapsed_us=(\d+)")
++LEGACY = re.compile(r"cuda (enter|return) (\w+)(?: status=-?\d+)?")
++
++
++def summarize(guest, log):
++    timed = {}
++    pending = None
++    durations = []
++    for line in log.splitlines():
++        match = TIMED.fullmatch(line)
++        if match:
++            event, name, stamp = match.groups()
++            if event == "enter":
++                timed[name] = int(stamp)
++                pending = name
++            elif name in timed:
++                elapsed = int(stamp) - timed.pop(name)
++                if elapsed < 0:
++                    raise ValueError("non-monotonic API markers")
++                durations.append({"api": name, "duration_us": elapsed})
++            continue
++        match = LEGACY.fullmatch(line)
++        if match:
++            event, name = match.groups()
++            if event == "enter":
++                pending = name
++            elif pending == name:
++                pending = None
++    return {
++        "guest_deadline_expired": guest["timed_out"],
++        "guest_deadline_seconds": guest.get("guest_timeout_seconds"),
++        "guest_elapsed_ms": guest["elapsed_ms"],
++        "completed_call_durations": durations,
++        "entry_without_return_marker": pending,
++    }
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("guest_report", type=Path)
++    parser.add_argument("client_log", type=Path)
++    args = parser.parse_args()
++    print(json.dumps(summarize(json.loads(args.guest_report.read_text()),
++                               args.client_log.read_text()), indent=2))
+diff --git a/tools/vm/run_vfio_guest.py b/tools/vm/run_vfio_guest.py
+index 1100ce4..f0f32fc 100755
+--- a/tools/vm/run_vfio_guest.py
++++ b/tools/vm/run_vfio_guest.py
+@@ -734,6 +734,7 @@ def main() -> int:
+         "bringup_level": args.bringup_level,
+         "runtime_engines": runtime_engines,
+         "elapsed_ms": elapsed_ms,
++        "guest_timeout_seconds": args.timeout,
+         "timed_out": timed_out,
+         "qemu_rc": rc,
+         "guest_run_rc": run_rc,

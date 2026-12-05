@@ -1,0 +1,1471 @@
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index ef6372c..97d59b7 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -36,14 +36,125 @@ use nv_rs_core::uvm::replayable_faults::{
+     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
+ };
+ 
++mod raw_pci {
++    use core::ffi::c_void;
++    extern "C" {
++        pub fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
++        pub fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
++        pub fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
++        pub fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
++    }
++}
++
++/// Phase 1 diagnosis: every engine access goes through `diag_access` first.
++mod diag_trace {
++    use core::ffi::c_void;
++    use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
++    use nv_rs_core::fifo::gm107_trace::{AccessTrace, Notes, Ring, Site};
++
++    static ARMED: AtomicBool = AtomicBool::new(false);
++    static LOCK: AtomicBool = AtomicBool::new(false);
++    /// Accesses skipped because another thread held the trace (`0x4d4f0000` at close).
++    static CONTENDED: AtomicU32 = AtomicU32::new(0);
++    static mut TRACE: AccessTrace = AccessTrace::new();
++    /// Recoverable from a stopped guest's memory image by its magic header.
++    #[no_mangle]
++    #[used]
++    static mut NV_RS_GM107_ACCESS_RING: Ring<512> = Ring::new();
++
++    fn emit(pci: *mut c_void, notes: Notes) {
++        for (code, value) in notes.items.iter().flatten() {
++            unsafe { super::nv_rs_bringup_note(pci, *code, *value) };
++        }
++    }
++
++    fn with_trace(f: impl FnOnce(&mut AccessTrace, &mut Ring<512>)) -> bool {
++        if LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
++            return false;
++        }
++        unsafe {
++            f(
++                &mut *core::ptr::addr_of_mut!(TRACE),
++                &mut *core::ptr::addr_of_mut!(NV_RS_GM107_ACCESS_RING),
++            )
++        };
++        LOCK.store(false, Ordering::Release);
++        true
++    }
++
++    pub fn open(pci: *mut c_void) {
++        if !super::GM107_DIAG_ACCESS_TRACE || pci.is_null() {
++            return;
++        }
++        let mut notes = Notes::default();
++        if with_trace(|trace, _| notes = trace.open()) {
++            ARMED.store(true, Ordering::Release);
++            emit(pci, notes);
++        }
++    }
++
++    pub fn close(pci: *mut c_void) {
++        if !ARMED.swap(false, Ordering::AcqRel) {
++            return;
++        }
++        let mut notes = Notes::default();
++        let _ = with_trace(|trace, _| notes = trace.close());
++        let contended = CONTENDED.swap(0, Ordering::Relaxed);
++        if contended != 0 {
++            unsafe { super::nv_rs_bringup_note(pci, 0x4d4f_0000, contended) };
++        }
++        emit(pci, notes);
++    }
++
++    #[inline]
++    pub fn access(pci: *mut c_void, site: Site, offset: u64) {
++        if !super::GM107_DIAG_ACCESS_TRACE || !ARMED.load(Ordering::Acquire) {
++            return;
++        }
++        let mut notes = Notes::default();
++        let recorded = with_trace(|trace, ring| {
++            if let Some(record) = trace.access(site, offset) {
++                match record.ring {
++                    Some((seq, word)) => ring.push(seq, word),
++                    None => ring.fold(),
++                }
++                notes = record.notes;
++            }
++        });
++        if !recorded {
++            CONTENDED.fetch_add(1, Ordering::Relaxed);
++            return;
++        }
++        emit(pci, notes);
++        // The ring entry must be globally visible before the access can stall the CPU.
++        fence(Ordering::SeqCst);
++    }
++}
++
++unsafe fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32 {
++    diag_trace::access(pci, nv_rs_core::fifo::gm107_trace::Site::Bar0Read, offset);
++    raw_pci::nv_rs_pci_read32(pci, offset, value)
++}
++
++unsafe fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32 {
++    diag_trace::access(pci, nv_rs_core::fifo::gm107_trace::Site::Bar0Write, offset);
++    raw_pci::nv_rs_pci_write32(pci, offset, value)
++}
++
++unsafe fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32 {
++    diag_trace::access(pci, nv_rs_core::fifo::gm107_trace::Site::Bar1Map, offset);
++    raw_pci::nv_rs_pci_bar1_map(pci, offset, bytes)
++}
++
++unsafe fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32 {
++    diag_trace::access(pci, nv_rs_core::fifo::gm107_trace::Site::Bar1Read, offset);
++    raw_pci::nv_rs_pci_bar1_read32(pci, offset, value)
++}
++
+ extern "C" {
+     fn nv_rs_pci_bar1_config_address(pci: *mut c_void, address: *mut u64) -> i32;
+-    fn nv_rs_pci_bar1_map(pci: *mut c_void, offset: u64, bytes: u64) -> i32;
+     fn nv_rs_pci_bar1_clear_userd(pci: *mut c_void, bytes: u64) -> i32;
+-    fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
+-    fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
+-    fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+     fn nv_rs_os_busy_us(microseconds: u32);
+     fn nv_rs_live_pci_irq() -> bool;
+@@ -194,6 +305,18 @@ const CCSR_BASE: u64 = 0x80_0000;
+ const RUNLIST_BASE_REG: u64 = 0x2270;
+ const RUNLIST_SUBMIT_REG: u64 = 0x2274;
+ const SCHED_DISABLE_REG: u64 = 0x2630;
++/// Phase 1 diagnosis (Claude, 2026-12-04): announce every BAR0/BAR1 access the engine
++/// issues inside a GM107 `MC_SERVICE_INTERRUPTS` window, before it is issued
++/// (`nv_rs_core::fifo::gm107_trace`). Logging and a RAM ring only; the access
++/// sequence itself is unchanged.
++const GM107_DIAG_ACCESS_TRACE: bool = true;
++/// Phase 1 diagnosis: `true` applies every stock GM107 FIFO write except the 0x2a04
++/// period (single-variable split). Not stock behavior; `false` keeps stock L304950.
++const GM107_DIAG_KEEP_FB_TIMEOUT: bool = false;
++/// Phase 1 discriminator (Claude, 2026-12-04): non-stock PBDMA0/1 GP and USERD reads
++/// at queue samples 1 and 2, plus one 0x2100 read after GM107 activation.
++/// Read-only. `false` restores f426a4f's access sequence exactly.
++const GM107_DIAG_PBDMA_DISCRIMINATOR: bool = true;
+ const TSG_PREEMPT_REG: u64 = 0x2634;
+ const RUNLIST_PREEMPT_REG: u64 = 0x2638;
+ const MAX_RUNLISTS: usize = 16;
+@@ -757,7 +880,9 @@ impl LiveEngine {
+             for address in [0x12d0, 0x2528, 0x2140, 0x26a4, 0x26ac, 0x2a04,
+                 0x4012c, 0x4212c, 0x40108, 0x42108, 0x40148, 0x42148,
+                 0x40058, 0x42058, 0x4005c, 0x4205c, 0x4013c, 0x4213c,
+-                0x4010c, 0x4210c, 0x4014c, 0x4214c] {
++                0x4010c, 0x4210c, 0x4014c, 0x4214c,
++                // Phase 1: sysmem flush page (stock writes 0x48800 at L120526).
++                0x100c10] {
+                 match io.read32(address) {
+                     Ok(word) => unsafe { nv_rs_bringup_note(self.pci, 0x6f00_0000 | address, word) },
+                     Err(err) => unsafe { nv_rs_bringup_note(self.pci, 0x6e00_0000 | address, err.0) },
+@@ -780,6 +905,9 @@ impl LiveEngine {
+                 }
+             }
+         }
++        if GM107_DIAG_PBDMA_DISCRIMINATOR && self.gm107_queue_samples <= 2 {
++            self.observe_gm107_pbdma_positions(&tables);
++        }
+         for &(id, runlist) in self.gm107_sample_channels.iter().flatten() {
+             let Some((slot, aperture)) = tables.channel_slot(id) else { continue };
+             if self.gm107_page_owners.get((id / 8) as usize).copied().unwrap_or(0) == 0 { continue }
+@@ -823,6 +951,73 @@ impl LiveEngine {
+         }
+     }
+ 
++    /// Phase 1 discriminator (Claude, 2026-12-04): stale USERD mapping vs stalled FIFO.
++    ///
++    /// For PBDMA units 0 and 1, in this order: CHANNEL, the bound channel's USERD
++    /// GP_GET/GP_PUT through PRAMIN, then the PBDMA's own GP_PUT, USERD, USERD_HI,
++    /// GP_GET, GP_FETCH, PB_FETCH, then CHANNEL again. The USERD words are read
++    /// first so that a PBDMA GP_PUT below them cannot be explained by a later
++    /// CPU update. Every BAR0 access goes through the traced wrappers, so a read
++    /// that stalls is the access trace's last announced access; the value notes
++    /// below are emitted only after their read returns.
++    ///
++    /// Note `0x4d56_0000 | sample << 8 | unit << 4 | index` carries a value;
++    /// bit 15 set carries the adapter error instead. Index 0..7 are the reads in
++    /// order, 8/9 the USERD GP_GET/GP_PUT, 10/11 the expected USERD VRAM address
++    /// (no access), 12 the number of USERD words read when that read failed.
++    /// The PBDMA reads have no stock-trace precedent.
++    #[inline(never)]
++    fn observe_gm107_pbdma_positions(
++        &mut self,
++        tables: &nv_rs_core::gpu::legacy_activation::UserdTables,
++    ) {
++        const READS: [u32; 8] = [0x40120, 0x40000, 0x40008, 0x4000c, 0x40014, 0x40050, 0x40054, 0x40120];
++        let sample = u32::from(self.gm107_queue_samples) << 8;
++        for unit in 0..2u32 {
++            let note = |index: u32, failed: bool, value: u32| {
++                let code = 0x4d56_0000 | sample | (unit << 4) | index | if failed { 0x8000 } else { 0 };
++                unsafe { nv_rs_bringup_note(self.pci, code, value) };
++            };
++            let mut io = Gm107Bar1Registers(self.pci);
++            let stride = unit * 0x2000;
++            for (index, address) in READS.into_iter().enumerate() {
++                let index = index as u32;
++                let word = match io.read32(address + stride) {
++                    Ok(word) => word,
++                    Err(err) => {
++                        note(index, true, err.0);
++                        break;
++                    }
++                };
++                note(index, false, word);
++                if index != 0 || word & 0x2000 == 0 {
++                    continue;
++                }
++                // CHANNEL is valid: read the bound channel's USERD words first.
++                let id = word & 0xfff;
++                let Some((slot, _)) = tables.channel_slot(id) else { continue };
++                note(10, false, slot as u32);
++                note(11, false, (slot >> 32) as u32);
++                if self.gm107_page_owners.get((id / 8) as usize).copied().unwrap_or(0) == 0 {
++                    continue;
++                }
++                let mut words = [0; 2];
++                let mut count = 0;
++                let ok = self.for_each_pramin_word(slot + u64::from(legacy_fifo::USERD_GP_GET_OFFSET), 8, |offset| {
++                    let rc = unsafe { nv_rs_pci_read32(self.pci, offset, &mut words[count]) };
++                    count += 1;
++                    rc == 0
++                });
++                if ok && count == 2 {
++                    note(8, false, words[0]);
++                    note(9, false, words[1]);
++                } else {
++                    note(12, true, count as u32);
++                }
++            }
++        }
++    }
++
+     // A failed access must never count as a zero word.
+     fn verify_zeroed_vram(&self, base: u64, bytes: u64) -> bool {
+         self.for_each_pramin_word(base, bytes, |offset| {
+@@ -2222,7 +2417,12 @@ impl LiveEngine {
+         if unsafe { nv_rs_pci_bar1_config_address(self.pci, &mut base) } != 0 {
+             return Err(status::INVALID_STATE);
+         }
+-        self.gm107_fifo_settings.insert(saved).apply(&mut io, base)
++        let fb = if GM107_DIAG_KEEP_FB_TIMEOUT {
++            nv_rs_core::fifo::gm107::FbTimeout::KeepCaptured
++        } else {
++            nv_rs_core::fifo::gm107::FbTimeout::Stock
++        };
++        self.gm107_fifo_settings.insert(saved).apply_with(&mut io, base, fb)
+     }
+ 
+     fn release_gm107_userd(&mut self) -> bool {
+@@ -2669,6 +2869,22 @@ impl LiveEngine {
+         // FECS has saved an initialized context into it.
+         self.gm107_image_destination = (profile.id == ChipId::Gm107).then_some(plan.context.address);
+         self.gr_ctx_vram = if profile.id == ChipId::Gm107 { 0 } else { plan.context.address };
++        // Phase 1 discriminator: PFIFO_INTR_0 after activation, before any client
++        // channel exists. No access-trace window is open here, so the read is
++        // announced (0x4d56_f000) before it is issued; 0x4d56_f001 is its value
++        // and 0x4d56_f002 the adapter error. Stock reads 0x2100 (19 reads).
++        if GM107_DIAG_PBDMA_DISCRIMINATOR && profile.id == ChipId::Gm107 {
++            let mut value = 0;
++            unsafe {
++                nv_rs_bringup_note(pci, 0x4d56_f000, 0x2100);
++                let rc = nv_rs_pci_read32(pci, 0x2100, &mut value);
++                if rc == 0 {
++                    nv_rs_bringup_note(pci, 0x4d56_f001, value);
++                } else {
++                    nv_rs_bringup_note(pci, 0x4d56_f002, rc as u32);
++                }
++            }
++        }
+         self.active = true;
+         true
+     }
+@@ -2991,6 +3207,13 @@ impl LiveEngine {
+         if !self.active || self.pci.is_null() {
+             return;
+         }
++        // GM107 interrupt status is answered by gm107_interrupt_status (gpu.rs,
++        // CMD_MC_SERVICE_INTERRUPTS). This routine is the GV100 service: it polls
++        // PGRAPH 0x400100 and may touch PBDMA units 2..13, 0x100e60, 0x259c, 0x2a00
++        // and Volta-only 0x407024/0x419bf0. The stock GM107 trace reads none of them.
++        if self.arch_mode.is_maxwell() {
++            return;
++        }
+         let fifo = self.rd32(0x2100);
+         if (fifo & 0x4000_0000) != 0 {
+             let rl_evt = self.rd32(0x2a00);
+@@ -3135,44 +3358,9 @@ impl RegisterIo for LiveEngine {
+ 
+ impl Engine for LiveEngine {
+     fn gm107_interrupt_status(&mut self, gpu: u32) -> Option<[u32; 2]> {
+-        if !self.active || self.gpu_id != gpu || self.pci.is_null()
+-            || self.arch_mode != EngineArchMode::Maxwell(ChipId::Gm107)
+-        {
+-            return None;
+-        }
+-        self.observe_gm107_queue_positions();
+-        let mut pending = [0u32; 2];
+-        for (index, value) in pending.iter_mut().enumerate() {
+-            // GM107 uses the two interrupt leaves of the GK20A MC.
+-            if unsafe { nv_rs_pci_read32(self.pci, 0x100 + 4 * index as u64, value) } != 0 {
+-                return None;
+-            }
+-            unsafe { nv_rs_bringup_note(self.pci, 0x4d49_0010 + index as u32, *value) };
+-        }
+-        if pending == [0x1000_0000, 0] {
+-            // The original M10 trace records a PRIVRING fault from a write to
+-            // 0x10eb14. Preserve the latch for any unrecognized transaction.
+-            let mut fault = [0u32; 3];
+-            for (index, offset) in [0x1100, 0x1140, 0x9084].into_iter().enumerate() {
+-                if unsafe { nv_rs_pci_read32(self.pci, offset, &mut fault[index]) } != 0 {
+-                    return None;
+-                }
+-                unsafe { nv_rs_bringup_note(self.pci, 0x4d49_0020 + index as u32, fault[index]) };
+-            }
+-            if fault[0] == 4 && fault[1] & 4 != 0 && fault[2] == 0x8010_eb17 {
+-                // Preserve the failed transaction's payload in the diagnostic.
+-                // Clearing the bus fault acknowledges this source and address;
+-                // it never issues the failed transaction or writes its data back.
+-                let mut data = 0;
+-                if unsafe { nv_rs_pci_read32(self.pci, 0x9088, &mut data) } != 0 {
+-                    return None;
+-                }
+-                unsafe { nv_rs_bringup_note(self.pci, 0x4d49_0023, data) };
+-                // The measured event reasserts after acknowledgement. Keep the
+-                // first transaction latched until its producer has been identified.
+-            }
+-        }
+-        Some(pending)
++        let status = self.gm107_interrupt_status_traced(gpu);
++        diag_trace::close(self.pci);
++        status
+     }
+ 
+     fn present(&self, gpu: u32) -> bool {
+@@ -4633,6 +4821,10 @@ impl LiveEnginePool {
+ 
+     #[inline(never)]
+     pub fn service_all_interrupts(&mut self) {
++        // Phase 1 diagnosis: the window closes when gm107_interrupt_status returns.
++        if let Some(eng) = self.engines.iter().find(|e| e.active && e.arch_mode.is_maxwell()) {
++            diag_trace::open(eng.pci);
++        }
+         for eng in self.engines.iter_mut() {
+             if eng.active {
+                 eng.service_interrupts();
+@@ -5393,3 +5585,47 @@ impl Engine for LiveEnginePool {
+         }
+     }
+ }
++
++/// Phase 1 diagnosis: the Maxwell status body, run inside the access-trace window.
++impl LiveEngine {
++    fn gm107_interrupt_status_traced(&mut self, gpu: u32) -> Option<[u32; 2]> {
++        if !self.active || self.gpu_id != gpu || self.pci.is_null()
++            || self.arch_mode != EngineArchMode::Maxwell(ChipId::Gm107)
++        {
++            return None;
++        }
++        self.observe_gm107_queue_positions();
++        let mut pending = [0u32; 2];
++        for (index, value) in pending.iter_mut().enumerate() {
++            // GM107 uses the two interrupt leaves of the GK20A MC.
++            if unsafe { nv_rs_pci_read32(self.pci, 0x100 + 4 * index as u64, value) } != 0 {
++                return None;
++            }
++            unsafe { nv_rs_bringup_note(self.pci, 0x4d49_0010 + index as u32, *value) };
++        }
++        if pending == [0x1000_0000, 0] {
++            // The original M10 trace records a PRIVRING fault from a write to
++            // 0x10eb14. Preserve the latch for any unrecognized transaction.
++            let mut fault = [0u32; 3];
++            for (index, offset) in [0x1100, 0x1140, 0x9084].into_iter().enumerate() {
++                if unsafe { nv_rs_pci_read32(self.pci, offset, &mut fault[index]) } != 0 {
++                    return None;
++                }
++                unsafe { nv_rs_bringup_note(self.pci, 0x4d49_0020 + index as u32, fault[index]) };
++            }
++            if fault[0] == 4 && fault[1] & 4 != 0 && fault[2] == 0x8010_eb17 {
++                // Preserve the failed transaction's payload in the diagnostic.
++                // Clearing the bus fault acknowledges this source and address;
++                // it never issues the failed transaction or writes its data back.
++                let mut data = 0;
++                if unsafe { nv_rs_pci_read32(self.pci, 0x9088, &mut data) } != 0 {
++                    return None;
++                }
++                unsafe { nv_rs_bringup_note(self.pci, 0x4d49_0023, data) };
++                // The measured event reasserts after acknowledgement. Keep the
++                // first transaction latched until its producer has been identified.
++            }
++        }
++        Some(pending)
++    }
++}
+diff --git a/src/nvidia/src/fifo.rs b/src/nvidia/src/fifo.rs
+index 9f1b596..c8b94c8 100644
+--- a/src/nvidia/src/fifo.rs
++++ b/src/nvidia/src/fifo.rs
+@@ -3,6 +3,7 @@
+ pub mod context;
+ pub mod deadline;
+ pub mod gm107;
++pub mod gm107_trace;
+ pub mod ids;
+ pub mod init;
+ pub mod load;
+diff --git a/src/nvidia/src/fifo/gm107.rs b/src/nvidia/src/fifo/gm107.rs
+index 4137be2..3e323a5 100644
+--- a/src/nvidia/src/fifo/gm107.rs
++++ b/src/nvidia/src/fifo/gm107.rs
+@@ -5,6 +5,14 @@ use nv_rs_abi::NvStatus;
+ 
+ const REGISTERS: [u32; 6] = [0x12d0, 0x26a4, 0x26ac, 0x2a04, 0x4012c, 0x4212c];
+ 
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum FbTimeout {
++    /// Stock L304950: keep bits 31:30, set the period to its maximum.
++    Stock,
++    /// Diagnostic only: leave the captured period in place.
++    KeepCaptured,
++}
++
+ pub struct FifoSettings {
+     saved: [u32; 6],
+     written: usize,
+@@ -23,7 +31,22 @@ impl FifoSettings {
+     }
+ 
+     pub fn apply(&mut self, io: &mut impl RegisterIo, bar1: u64) -> Result<(), NvStatus> {
+-        let fb_timeout = (self.saved[3] & 0xc000_0000) | 0x3fff_ffff;
++        self.apply_with(io, bar1, FbTimeout::Stock)
++    }
++
++    /// `FbTimeout::KeepCaptured` is a diagnostic single-variable split, not stock
++    /// behavior: every other traced write is applied, while 0x2a04 is rewritten
++    /// with its captured value so the restore sequence is unchanged.
++    pub fn apply_with(
++        &mut self,
++        io: &mut impl RegisterIo,
++        bar1: u64,
++        fb: FbTimeout,
++    ) -> Result<(), NvStatus> {
++        let fb_timeout = match fb {
++            FbTimeout::Stock => (self.saved[3] & 0xc000_0000) | 0x3fff_ffff,
++            FbTimeout::KeepCaptured => self.saved[3],
++        };
+         let bif_base = ((bar1 >> 26) & 0x3fff) as u32;
+         let values = [bif_base, 0xc242, 0x100, fb_timeout, 0xffff, 0xffff];
+         for (i, (reg, value)) in REGISTERS.into_iter().zip(values).enumerate() {
+@@ -100,4 +123,28 @@ mod tests {
+             assert_eq!(io.writes.len(), 2 * count);
+         }
+     }
++
++    #[test]
++    fn diagnostic_split_keeps_captured_fb_timeout_only() {
++        let mut io = Io { writes: Vec::new(), fail: None };
++        let mut config = FifoSettings::capture(&mut io).unwrap();
++        config
++            .apply_with(&mut io, 0xe00_0000_0000, FbTimeout::KeepCaptured)
++            .unwrap();
++        // Stock guest BAR1 0xe0000000000 yields the stock L304932 value 0.
++        assert_eq!(
++            io.writes,
++            [
++                (0x12d0, 0),
++                (0x26a4, 0xc242),
++                (0x26ac, 0x100),
++                (0x2a04, 0x8000_03ff),
++                (0x4012c, 0xffff),
++                (0x4212c, 0xffff),
++            ]
++        );
++        config.restore(&mut io).unwrap();
++        assert_eq!(io.writes.len(), 12);
++        assert_eq!(io.writes[8], (0x2a04, 0x8000_03ff));
++    }
+ }
+diff --git a/src/nvidia/src/fifo/gm107_trace.rs b/src/nvidia/src/fifo/gm107_trace.rs
+new file mode 100644
+index 0000000..129a0d9
+--- /dev/null
++++ b/src/nvidia/src/fifo/gm107_trace.rs
+@@ -0,0 +1,329 @@
++//! Bounded per-access trace of the GM107 interrupt-service window.
++//!
++//! Diagnostic only (Phase 1 completion-timeout localization). The kernel arms a
++//! window when `MC_SERVICE_INTERRUPTS` enters, records every BAR0/BAR1 access the
++//! engine issues until the Maxwell status read returns, and closes it. Each access
++//! is announced *before* it is issued, so the last announced access is the one in
++//! flight or an earlier one whose successors were not announced.
++//!
++//! Two channels carry the record:
++//! * console notes, bounded per window and per run, with a 16-bit sequence so a
++//!   dropped note shows up as a gap;
++//! * a fixed RAM ring with a magic header, written before every access. It is not
++//!   bounded by the console budget and can be recovered from a stopped guest's
++//!   memory image.
++//!
++//! Neither channel can name an access the engine did not issue (userspace mapped
++//! accesses, another requester behind the same root port).
++
++/// One access, announced before it is issued.
++pub const NOTE_ACCESS: u32 = 0x4d4b_0000; // | seq & 0xffff; value = site << 24 | offset
++/// A window opened; value = the next access sequence.
++pub const NOTE_OPEN: u32 = 0x4d4c_0000; // | window
++/// A window closed normally; value = the next access sequence.
++pub const NOTE_CLOSE: u32 = 0x4d4c_8000; // | window
++/// Identical consecutive accesses folded into the previous note; value = extra count.
++pub const NOTE_REPEAT: u32 = 0x4d4d_0000; // | seq & 0xffff of the folded access
++/// The per-window note budget ran out; value = first unannounced sequence.
++pub const NOTE_BUDGET: u32 = 0x4d4e_0000; // | window
++/// A new window opened while one was still open; value = its next sequence.
++pub const NOTE_ABANDONED: u32 = 0x4d4c_4000; // | window
++
++/// Windows announced on the console. The fatal run stalled in its second poll.
++pub const MAX_WINDOWS: u16 = 8;
++/// Access notes per window. One GM107 poll issues about 130 distinct accesses.
++pub const MAX_NOTES_PER_WINDOW: u16 = 192;
++
++/// `["NVRT", "PTC1"]` as little-endian words.
++pub const RING_MAGIC: [u32; 2] = [0x5452_564e, 0x3143_5450];
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[repr(u8)]
++pub enum Site {
++    Bar0Read = 1,
++    Bar0Write = 2,
++    /// Offset is the BAR1 page number (`offset >> 12`).
++    Bar1Map = 3,
++    /// Offset is relative to the current BAR1 map.
++    Bar1Read = 4,
++}
++
++pub const fn encode(site: Site, offset: u64) -> u32 {
++    let offset = match site {
++        Site::Bar1Map => offset >> 12,
++        _ => offset,
++    };
++    ((site as u32) << 24) | (offset as u32 & 0x00ff_ffff)
++}
++
++/// Console output for one event. At most two notes.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub struct Notes {
++    pub items: [Option<(u32, u32)>; 2],
++}
++
++impl Notes {
++    fn push(&mut self, code: u32, value: u32) {
++        if let Some(slot) = self.items.iter_mut().find(|slot| slot.is_none()) {
++            *slot = Some((code, value));
++        }
++    }
++}
++
++/// What the kernel must do for one access while a window is open.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct Record {
++    /// `Some((seq, word))` to append to the RAM ring; `None` for a folded repeat.
++    pub ring: Option<(u32, u32)>,
++    pub notes: Notes,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct AccessTrace {
++    /// Sequence of the next distinct access, across all windows.
++    seq: u32,
++    windows: u16,
++    open: bool,
++    printed: u16,
++    budget_noted: bool,
++    last: Option<u32>,
++    repeats: u32,
++}
++
++impl AccessTrace {
++    pub const fn new() -> Self {
++        Self { seq: 0, windows: 0, open: false, printed: 0, budget_noted: false, last: None, repeats: 0 }
++    }
++
++    pub const fn is_open(&self) -> bool {
++        self.open
++    }
++
++    fn console(&self) -> bool {
++        self.windows <= MAX_WINDOWS
++    }
++
++    fn flush_repeats(&mut self, notes: &mut Notes) {
++        if self.repeats != 0 && self.console() && self.printed <= MAX_NOTES_PER_WINDOW {
++            notes.push(NOTE_REPEAT | (self.seq.wrapping_sub(1) & 0xffff), self.repeats);
++        }
++        self.repeats = 0;
++    }
++
++    /// Opens a window. A window left open is reported as abandoned first.
++    pub fn open(&mut self) -> Notes {
++        let mut notes = Notes::default();
++        if self.open {
++            self.flush_repeats(&mut notes);
++            if self.console() {
++                notes.push(NOTE_ABANDONED | u32::from(self.windows), self.seq);
++            }
++        }
++        self.windows = self.windows.saturating_add(1);
++        self.open = true;
++        self.printed = 0;
++        self.budget_noted = false;
++        self.last = None;
++        self.repeats = 0;
++        if self.console() {
++            notes.push(NOTE_OPEN | u32::from(self.windows), self.seq);
++        }
++        notes
++    }
++
++    /// Records one access, before it is issued. Outside a window nothing is recorded.
++    pub fn access(&mut self, site: Site, offset: u64) -> Option<Record> {
++        if !self.open {
++            return None;
++        }
++        let word = encode(site, offset);
++        if self.last == Some(word) {
++            self.repeats = self.repeats.saturating_add(1);
++            return Some(Record { ring: None, notes: Notes::default() });
++        }
++        let mut notes = Notes::default();
++        self.flush_repeats(&mut notes);
++        let seq = self.seq;
++        self.seq = self.seq.wrapping_add(1);
++        self.last = Some(word);
++        if self.console() {
++            if self.printed < MAX_NOTES_PER_WINDOW {
++                self.printed += 1;
++                notes.push(NOTE_ACCESS | (seq & 0xffff), word);
++            } else if !self.budget_noted {
++                self.budget_noted = true;
++                // Stop folding notes once the budget is gone: the ring keeps them.
++                self.printed = MAX_NOTES_PER_WINDOW + 1;
++                notes.push(NOTE_BUDGET | u32::from(self.windows), seq);
++            }
++        }
++        Some(Record { ring: Some((seq, word)), notes })
++    }
++
++    pub fn close(&mut self) -> Notes {
++        let mut notes = Notes::default();
++        if !self.open {
++            return notes;
++        }
++        self.flush_repeats(&mut notes);
++        self.open = false;
++        if self.console() {
++            notes.push(NOTE_CLOSE | u32::from(self.windows), self.seq);
++        }
++        notes
++    }
++}
++
++impl Default for AccessTrace {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// The RAM copy: a magic header, the next slot, the fold count of the newest
++/// entry, then `(seq, word)` pairs. Recover with a scan for `RING_MAGIC`.
++#[repr(C)]
++pub struct Ring<const N: usize> {
++    magic: [u32; 2],
++    head: u32,
++    repeats: u32,
++    entries: [[u32; 2]; N],
++}
++
++impl<const N: usize> Ring<N> {
++    pub const fn new() -> Self {
++        Self { magic: RING_MAGIC, head: 0, repeats: 0, entries: [[0; 2]; N] }
++    }
++
++    pub fn push(&mut self, seq: u32, word: u32) {
++        // The slot is filled before head moves, so a torn image shows the older head.
++        self.entries[self.head as usize % N] = [seq, word];
++        self.repeats = 0;
++        self.head = self.head.wrapping_add(1);
++    }
++
++    pub fn fold(&mut self) {
++        self.repeats = self.repeats.saturating_add(1);
++    }
++
++    /// The newest `(seq, word)` and its fold count.
++    pub fn newest(&self) -> Option<((u32, u32), u32)> {
++        if self.head == 0 {
++            return None;
++        }
++        let [seq, word] = self.entries[(self.head.wrapping_sub(1)) as usize % N];
++        Some(((seq, word), self.repeats))
++    }
++}
++
++impl<const N: usize> Default for Ring<N> {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    extern crate std;
++    use super::*;
++    use std::vec::Vec;
++
++    fn codes(notes: Notes) -> Vec<(u32, u32)> {
++        notes.items.iter().flatten().copied().collect()
++    }
++
++    #[test]
++    fn nothing_is_recorded_outside_a_window() {
++        let mut trace = AccessTrace::new();
++        assert_eq!(trace.access(Site::Bar0Read, 0x2100), None);
++        assert!(codes(trace.close()).is_empty());
++    }
++
++    #[test]
++    fn accesses_are_announced_in_order_and_repeats_fold() {
++        let mut trace = AccessTrace::new();
++        assert_eq!(codes(trace.open()), [(NOTE_OPEN | 1, 0)]);
++        let first = trace.access(Site::Bar0Read, 0x2100).unwrap();
++        assert_eq!(first.ring, Some((0, 0x0100_2100)));
++        assert_eq!(codes(first.notes), [(NOTE_ACCESS, 0x0100_2100)]);
++        // A 50-read poll of one register is one note plus a fold count.
++        for _ in 0..51 {
++            let _ = trace.access(Site::Bar0Read, 0x40_0100);
++        }
++        let next = trace.access(Site::Bar0Write, 0x40_0100).unwrap();
++        assert_eq!(
++            codes(next.notes),
++            [(NOTE_REPEAT | 1, 50), (NOTE_ACCESS | 2, 0x0240_0100)]
++        );
++        assert_eq!(codes(trace.close()), [(NOTE_CLOSE | 1, 3)]);
++    }
++
++    #[test]
++    fn bar1_sites_encode_page_and_window_offset() {
++        assert_eq!(encode(Site::Bar1Map, 0x1234_5000), 0x0301_2345);
++        assert_eq!(encode(Site::Bar1Read, 0x48), 0x0400_0048);
++        assert_eq!(encode(Site::Bar0Read, 0x80_0044), 0x0180_0044);
++    }
++
++    #[test]
++    fn budget_is_announced_once_and_the_ring_keeps_recording() {
++        let mut trace = AccessTrace::new();
++        let _ = trace.open();
++        let mut printed = 0;
++        let mut budget = Vec::new();
++        for i in 0..(u64::from(MAX_NOTES_PER_WINDOW) + 10) {
++            let record = trace.access(Site::Bar0Read, 4 * i).unwrap();
++            assert_eq!(record.ring, Some((i as u32, 0x0100_0000 | (4 * i) as u32)));
++            for (code, value) in codes(record.notes) {
++                match code & 0xffff_0000 {
++                    NOTE_ACCESS => printed += 1,
++                    NOTE_BUDGET => budget.push((code, value)),
++                    other => panic!("unexpected note {other:#x}"),
++                }
++            }
++        }
++        assert_eq!(printed, usize::from(MAX_NOTES_PER_WINDOW));
++        assert_eq!(budget, [(NOTE_BUDGET | 1, u32::from(MAX_NOTES_PER_WINDOW))]);
++    }
++
++    #[test]
++    fn console_stops_after_the_window_limit() {
++        let mut trace = AccessTrace::new();
++        for window in 1..=MAX_WINDOWS {
++            assert_eq!(codes(trace.open())[0], (NOTE_OPEN | u32::from(window), u32::from(window - 1)));
++            let _ = trace.access(Site::Bar0Read, 0x100);
++            let _ = trace.close();
++        }
++        assert!(codes(trace.open()).is_empty());
++        let record = trace.access(Site::Bar0Read, 0x104).unwrap();
++        assert!(codes(record.notes).is_empty());
++        assert_eq!(record.ring, Some((u32::from(MAX_WINDOWS), 0x0100_0104)));
++        assert!(codes(trace.close()).is_empty());
++    }
++
++    #[test]
++    fn reopening_reports_the_abandoned_window() {
++        let mut trace = AccessTrace::new();
++        let _ = trace.open();
++        let _ = trace.access(Site::Bar0Read, 0x2100);
++        let _ = trace.access(Site::Bar0Read, 0x2100);
++        assert_eq!(
++            codes(trace.open()),
++            [(NOTE_REPEAT, 1), (NOTE_ABANDONED | 1, 1)]
++        );
++        assert!(trace.is_open());
++    }
++
++    #[test]
++    fn ring_newest_entry_tracks_pushes_and_folds() {
++        let mut ring = Ring::<4>::new();
++        assert_eq!(ring.newest(), None);
++        for seq in 0..6 {
++            ring.push(seq, 0x0100_0000 | seq);
++        }
++        ring.fold();
++        ring.fold();
++        assert_eq!(ring.newest(), Some(((5, 0x0100_0005), 2)));
++        assert_eq!(ring.magic, RING_MAGIC);
++    }
++}
+diff --git a/tools/phase1_access_trace.py b/tools/phase1_access_trace.py
+new file mode 100644
+index 0000000..eaaa986
+--- /dev/null
++++ b/tools/phase1_access_trace.py
+@@ -0,0 +1,370 @@
++#!/usr/bin/env python3
++"""Localize a stalled GM107 access from the Phase 1 access trace.
++
++Input: a guest console log carrying `nv_rs_core::fifo::gm107_trace` notes and,
++optionally, a raw guest memory image holding the `NV_RS_GM107_ACCESS_RING`.
++Output: one JSON verdict that states how far each channel can localize the stall
++and why it cannot go further.
++
++The console channel can never be exact. An access is announced before it is
++issued, so the last announced access is either the one in flight or an earlier
++one whose successors' notes were lost before the guest stopped. The RAM ring is
++written and fenced before each access, so its newest entry is the access in
++flight, unless that entry is a posted write (the CPU does not wait for it).
++
++Usage: phase1_access_trace.py CONSOLE_LOG [--ring-image FILE] [--ring-entries N]
++"""
++import argparse
++import json
++import re
++import struct
++import sys
++from pathlib import Path
++
++NOTE_ACCESS = 0x4D4B0000
++NOTE_OPEN = 0x4D4C0000
++NOTE_CLOSE = 0x4D4C8000
++NOTE_ABANDONED = 0x4D4C4000
++NOTE_REPEAT = 0x4D4D0000
++NOTE_BUDGET = 0x4D4E0000
++NOTE_CONTENDED = 0x4D4F0000
++RING_MAGIC = (0x5452564E, 0x31435450)
++SITES = {1: "bar0-read", 2: "bar0-write", 3: "bar1-map", 4: "bar1-read"}
++
++LINE = re.compile(r"\[\s*([0-9.]+)\]\s+nvidia_rs \S+: bringup note ([0-9a-f]{8}) ([0-9a-f]{8})")
++
++
++def parse_console(text):
++    """All bringup notes as (seconds, code, value), in log order."""
++    return [(float(t), int(c, 16), int(v, 16)) for t, c, v in LINE.findall(text)]
++
++
++def decode(word):
++    site = SITES.get(word >> 24, f"unknown-{word >> 24}")
++    offset = word & 0xFFFFFF
++    if site == "bar1-map":
++        return {"site": site, "bar1_page": hex(offset)}
++    return {"site": site, "offset": hex(offset)}
++
++
++def console_windows(notes):
++    windows = []
++    current = None
++    for t, code, value in notes:
++        high, low = code & 0xFFFF0000, code & 0xFFFF
++        if high == NOTE_OPEN & 0xFFFF0000 and code & 0xC000 == 0:
++            current = {"window": low, "opened": t, "start": value, "accesses": [],
++                       "repeats": {}, "budget": None, "end": None, "contended": 0}
++            windows.append(current)
++        elif current is None:
++            continue
++        elif high == NOTE_ACCESS:
++            current["accesses"].append((t, low, value))
++        elif high == NOTE_REPEAT:
++            current["repeats"][low] = value
++        elif high == NOTE_BUDGET:
++            current["budget"] = value
++        elif high == NOTE_CONTENDED:
++            current["contended"] += value
++        elif high == NOTE_CLOSE & 0xFFFF0000 and code & 0xC000 == 0x8000:
++            current["end"] = ("closed", value)
++            current = None
++        elif high == NOTE_CLOSE & 0xFFFF0000 and code & 0xC000 == 0x4000:
++            current["end"] = ("abandoned", value)
++            current = None
++    return windows
++
++
++def gaps(window):
++    expected = window["start"] & 0xFFFF
++    missing = []
++    for _, seq, _ in window["accesses"]:
++        if seq != expected:
++            missing.append({"expected": expected, "found": seq})
++        expected = (seq + 1) & 0xFFFF
++    return missing
++
++
++def console_verdict(notes):
++    windows = console_windows(notes)
++    if not windows:
++        return {"localization": "no-trace", "why": "the log carries no access-trace notes"}
++    last = windows[-1]
++    out = {"windows": len(windows), "window": last["window"], "opened_s": last["opened"]}
++    if last["end"] is not None:
++        out.update(localization="outside-traced-window", why=(
++            "every announced window closed; the stalled access was not issued by the engine "
++            "inside MC_SERVICE_INTERRUPTS (userspace mapped access, another kernel path or "
++            "another requester behind the root port), or a later window's open note was lost"))
++        return out
++    missing = gaps(last)
++    if not last["accesses"]:
++        out.update(localization="window-open-no-access", why=(
++            "the window opened but no access was announced; the stall is at or after its first "
++            "access, or outside the engine"))
++        return out
++    t, seq, word = last["accesses"][-1]
++    out["last_announced"] = {"seq16": seq, "at_s": t, **decode(word),
++                             "folded_repeats": last["repeats"].get(seq, 0)}
++    if missing:
++        out.update(localization="window-only", gaps=missing, why=(
++            "the console dropped access notes inside the window; only the window is localized"))
++    elif last["budget"] is not None:
++        out.update(localization="after-budget", first_unannounced_seq=last["budget"], why=(
++            "the per-window note budget ran out; the stall is at or after the first "
++            "unannounced access and needs the RAM ring"))
++    else:
++        out.update(localization="at-or-after-last-announced", why=(
++            "the console cannot show a lost tail: the stall is the last announced access or a "
++            "later one whose note was not emitted before the guest stopped"))
++    if out["last_announced"]["site"] == "bar0-write":
++        out["posted_write_caveat"] = (
++            "the last announced access is a posted write; the CPU does not wait for it, so the "
++            "timed-out read is a later access, or a read held behind this write")
++    if last["contended"]:
++        out["contended"] = last["contended"]
++    return out
++
++
++def find_rings(image, entries):
++    magic = struct.pack("<II", *RING_MAGIC)
++    size = 16 + 8 * entries
++    rings = []
++    start = 0
++    while True:
++        at = image.find(magic, start)
++        if at < 0:
++            return rings
++        start = at + 4
++        if at + size > len(image):
++            continue
++        head, repeats = struct.unpack_from("<II", image, at + 8)
++        if head == 0:
++            continue  # the module's initial image, not a live ring
++        slot = (head - 1) % entries
++        seq, word = struct.unpack_from("<II", image, at + 16 + 8 * slot)
++        rings.append({"at": at, "head": head, "seq": seq, "word": word, "repeats": repeats})
++
++
++def ring_verdict(image, entries, console):
++    rings = find_rings(image, entries)
++    if not rings:
++        return {"localization": "ring-absent", "why": "no live ring with the magic header"}
++    best = max(rings, key=lambda r: r["head"])
++    out = {"candidates": len(rings), "image_offset": hex(best["at"]),
++           "newest": {"seq": best["seq"], **decode(best["word"]), "folded_repeats": best["repeats"]}}
++    last = console.get("last_announced")
++    if last and (best["seq"] & 0xFFFF) < last["seq16"] and best["seq"] < 0x10000:
++        out.update(localization="ring-inconsistent", why=(
++            "the ring is older than the console; the image is torn or from another load"))
++        return out
++    if len(rings) > 1:
++        out["ambiguity"] = "more than one live ring; the one with the largest head was used"
++    if out["newest"]["site"] == "bar0-write":
++        out.update(localization="ring-posted-write", why=(
++            "the newest access is a posted write; the CPU stalled at a later access the engine "
++            "did not issue, or behind this write"))
++    else:
++        out.update(localization="ring-exact", why=(
++            "the newest ring entry was written and fenced before its access; it is the access "
++            "in flight"))
++    return out
++
++
++# Phase 1 discriminator (rmapi_engine.rs observe_gm107_pbdma_positions): stale USERD
++# mapping vs stalled FIFO. Read order per PBDMA unit, at queue samples 1 and 2.
++NOTE_DISC = 0x4D560000
++NOTE_DISC_ACTIVATION = 0x4D56F000  # announce; +1 value; +2 adapter error
++DISC_READS = ["CHANNEL", "GP_PUT", "USERD", "USERD_HI", "GP_GET", "GP_FETCH", "PB_FETCH",
++              "CHANNEL_AGAIN"]
++DISC_OFFSETS = {0x40120: "CHANNEL", 0x40000: "GP_PUT", 0x40008: "USERD", 0x4000C: "USERD_HI",
++                0x40014: "GP_GET", 0x40050: "GP_FETCH", 0x40054: "PB_FETCH"}
++CHANNEL_VALID = 1 << 13
++LB_ERROR, MEMOP_TIMEOUT = 1 << 24, 1 << 23
++
++
++def discriminator_notes(notes):
++    """Activation 0x2100 state and per-(sample, unit) values/errors, in log order."""
++    activation = {"announced": False}
++    units = {}
++    last = None
++    for _, code, value in notes:
++        if code & 0xFFFF0000 != NOTE_DISC:
++            continue
++        low = code & 0xFFFF
++        if low & 0xF000 == 0xF000:
++            kind = {0: "announced", 1: "value", 2: "error"}.get(low & 0xFFF)
++            if kind == "announced":
++                activation["announced"] = True
++            elif kind:
++                activation[kind] = value
++            last = ("activation", kind)
++            continue
++        failed = bool(low & 0x8000)
++        sample, unit, index = (low >> 8) & 0x7F, (low >> 4) & 0xF, low & 0xF
++        entry = units.setdefault((sample, unit), {"values": {}, "errors": {}})
++        (entry["errors"] if failed else entry["values"])[index] = value
++        last = ("unit", sample, unit)
++    return activation, units, last
++
++
++def unit_reads(entry):
++    """Values of the eight register reads, or the first read without a value."""
++    values, errors = entry["values"], entry["errors"]
++    for index, name in enumerate(DISC_READS):
++        if index in errors:
++            return None, {"read": name, "state": "adapter-error", "error": hex(errors[index])}
++        if index not in values:
++            return None, {"read": name, "state": "no-value"}
++    return {name: values[i] for i, name in enumerate(DISC_READS)}, None
++
++
++def classify_unit(samples):
++    """Decision table over the samples of one PBDMA unit, oldest first."""
++    rows = []
++    for entry in samples:
++        reads, missing = unit_reads(entry)
++        if missing:
++            return {"class": "incomplete", "missing": missing}
++        if not reads["CHANNEL"] & CHANNEL_VALID:
++            return {"class": "no-channel", "why": "the PBDMA holds no valid channel"}
++        if reads["CHANNEL"] != reads["CHANNEL_AGAIN"]:
++            return {"class": "switched", "why": "CHANNEL changed between its bracketing reads"}
++        values = entry["values"]
++        if 10 not in values or 11 not in values:
++            return {"class": "incomplete", "missing": {"read": "expected-userd", "state": "no-value"}}
++        if 8 not in values or 9 not in values:
++            return {"class": "incomplete", "missing": {"read": "userd-gp-words", "state": "no-value"}}
++        rows.append({"chid": reads["CHANNEL"] & 0xFFF, **reads,
++                     "expected_userd": (values[10] & ~0x1FF & 0xFFFFFFFF, values[11] & 0xFF),
++                     "userd_gp_get": values[8], "userd_gp_put": values[9]})
++    if len(rows) < 2:
++        return {"class": "one-sample", "why": "the table needs two samples of the unit"}
++    if len({r["chid"] for r in rows}) != 1:
++        return {"class": "switched", "why": "the unit held different channels in the two samples"}
++    out = {"chid": rows[0]["chid"], "samples": [
++        {k: (hex(v) if isinstance(v, int) else [hex(x) for x in v]) for k, v in r.items()
++         if k != "CHANNEL_AGAIN"} for r in rows]}
++    out["caveat"] = (
++        "two samples show what did or did not change between two instants; they do not "
++        "establish a cause, and a change can fall outside the interval")
++    if any((r["USERD"], r["USERD_HI"]) != r["expected_userd"] for r in rows):
++        return {**out, "class": "ramfc-userd-mismatch", "why": (
++            "the PBDMA's USERD pointer differs from the channel's VRAM slot with the video "
++            "target"), "consistent_with": "a stale RAMFC USERD pointer"}
++    first, second = rows
++    moved = {name for name in ("GP_PUT", "GP_GET", "GP_FETCH", "PB_FETCH",
++                               "userd_gp_get", "userd_gp_put")
++             if first[name] != second[name]}
++    out["changed"] = sorted(moved)
++    # Consumption is decided first: a GP_GET change rules out every "unchanged" row.
++    if moved & {"GP_GET", "userd_gp_get"}:
++        return {**out, "class": "progressing", "why": (
++            "GP_GET changed between the samples: consumption moved in the interval")}
++    if all(r["userd_gp_put"] == r["userd_gp_get"] for r in rows):
++        return {**out, "class": "no-pending-work", "why": "USERD GP_PUT == GP_GET in both samples"}
++    if moved & {"GP_FETCH", "PB_FETCH", "GP_PUT"}:
++        return {**out, "class": "ambiguous", "why": (
++            "GP_GET did not move but " + ", ".join(sorted(moved & {"GP_FETCH", "PB_FETCH",
++                                                                     "GP_PUT"}))
++            + " changed, with no GP_GET change between the samples")}
++    # From here no PBDMA position changed between the samples.
++    if all(r["GP_PUT"] < r["userd_gp_put"] and r["GP_FETCH"] == r["GP_GET"] for r in rows):
++        return {**out, "class": "gp-put-lags-userd", "why": (
++            "in both samples the PBDMA GP_PUT is below the USERD GP_PUT read before it, and "
++            "no PBDMA position changed"), "consistent_with": "Host not observing the USERD "
++            "GP_PUT update (stale USERD view)"}
++    if all(r["GP_PUT"] == r["userd_gp_put"] and r["GP_FETCH"] > r["GP_GET"] for r in rows):
++        return {**out, "class": "fetched-not-consumed", "why": (
++            "in both samples GP_FETCH is ahead of GP_GET and neither changed"),
++            "consistent_with": "GPFIFO entries requested but not returned (sysmem fetch)"}
++    if all(r["GP_PUT"] == r["userd_gp_put"] and r["GP_FETCH"] == r["GP_GET"] < r["GP_PUT"]
++           for r in rows):
++        return {**out, "class": "put-taken-nothing-fetched", "why": (
++            "in both samples the PBDMA holds the USERD GP_PUT with GP_FETCH == GP_GET below "
++            "it, and nothing changed"), "consistent_with": "the PBDMA not issuing GPFIFO fetches"}
++    return {**out, "class": "ambiguous", "why": (
++        "positions are unchanged between the samples but match no row of the table")}
++
++
++def discriminator_verdict(notes, console=None):
++    activation, units, last = discriminator_notes(notes)
++    if not activation["announced"] and not units:
++        return {"present": False}
++    out = {"present": True, "activation": {}}
++    if "value" in activation:
++        word = activation["value"]
++        out["activation"] = {"pfifo_intr_0": hex(word), "lb_error": bool(word & LB_ERROR),
++                             "memop_timeout": bool(word & MEMOP_TIMEOUT)}
++        if word & LB_ERROR:
++            out["activation"]["note"] = ("LB_ERROR is set before any client channel exists; "
++                                         "it is not evidence of a GPFIFO fetch failure")
++    elif "error" in activation:
++        out["activation"] = {"state": "adapter-error", "error": hex(activation["error"])}
++    elif activation["announced"]:
++        out["activation"] = {"state": "stalled-or-dropped", "read": "0x2100"}
++    else:
++        out["activation"] = {"state": "absent"}
++    out["units"] = {}
++    for unit in sorted({u for _, u in units}):
++        samples = [units[(s, u)] for s, u in sorted(units) if u == unit]
++        out["units"][str(unit)] = classify_unit(samples)
++    # A missing value is a stalled read only if nothing was logged after it.
++    stalled = None
++    if last and last[0] == "activation" and out["activation"].get("state") == "stalled-or-dropped":
++        stalled = {"read": "0x2100", "where": "activation"}
++    elif last and last[0] == "unit":
++        entry = units[last[1:]]
++        _, missing = unit_reads(entry)
++        if missing and missing["state"] == "no-value":
++            stalled = {"read": missing["read"], "sample": last[1], "unit": last[2]}
++            values = entry["values"]
++            # Between CHANNEL and GP_PUT the kernel reads the bound USERD through PRAMIN.
++            if (missing["read"] == "GP_PUT" and values.get(0, 0) & CHANNEL_VALID
++                    and 10 in values and 8 not in values and 12 not in entry["errors"]):
++                stalled["read"] = "USERD_GP_WORDS"
++                stalled["note"] = ("the stall is in the PRAMIN read of the channel's USERD, or the "
++                                   "kernel skipped it because the page is not owned and GP_PUT "
++                                   "then stalled; the access trace separates the two")
++    if stalled:
++        out["stalled_read"] = stalled
++        out["stalled_read"]["why"] = (
++            "the newest discriminator note is followed by no value for this read; it stalled, "
++            "or its note and every later note were lost")
++        announced = (console or {}).get("last_announced", {})
++        offset = int(announced.get("offset", "0x0"), 16)
++        name = DISC_OFFSETS.get(offset & ~0x2000)
++        if (stalled["read"] == "USERD_GP_WORDS" and announced.get("site") == "bar0-read"
++                and name == "GP_PUT"):
++            stalled["read"] = "GP_PUT"
++            stalled["note"] = ("the USERD read was skipped (page not owned); the access trace "
++                               "names the PBDMA GP_PUT read")
++        if announced.get("site"):
++            agrees =(announced["site"] == "bar0-read" and name is not None
++                      and name == stalled["read"].replace("_AGAIN", ""))
++            stalled["access_trace"] = {"site": announced["site"],
++                                       "offset": announced.get("offset"), "agrees": agrees}
++    return out
++
++
++def main(argv=None):
++    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
++    parser.add_argument("console_log", type=Path)
++    parser.add_argument("--ring-image", type=Path)
++    parser.add_argument("--ring-entries", type=int, default=512)
++    args = parser.parse_args(argv)
++    notes = parse_console(args.console_log.read_text(errors="replace"))
++    verdict = {"console": console_verdict(notes)}
++    disc = discriminator_verdict(notes, verdict["console"])
++    if disc["present"]:
++        verdict["discriminator"] = disc
++    if args.ring_image:
++        verdict["ring"] = ring_verdict(args.ring_image.read_bytes(), args.ring_entries,
++                                       verdict["console"])
++    json.dump(verdict, sys.stdout, indent=2)
++    print()
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/tests/test_phase1_access_trace.py b/tools/tests/test_phase1_access_trace.py
+new file mode 100644
+index 0000000..f9a6a3c
+--- /dev/null
++++ b/tools/tests/test_phase1_access_trace.py
+@@ -0,0 +1,264 @@
++#!/usr/bin/env python3
++"""Tests for tools/phase1_access_trace.py on synthetic consoles and ring images."""
++import struct
++import sys
++import unittest
++from pathlib import Path
++
++TOOLS = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(TOOLS))
++import phase1_access_trace as tr  # noqa: E402
++
++
++def note(t, code, value):
++    return f"[{t:12.6f}] nvidia_rs 0000:01:00.0: bringup note {code:08x} {value:08x}\n"
++
++
++def window(n, start, accesses, t=17.0, close=True, repeat=None):
++    text = note(t, tr.NOTE_OPEN | n, start)
++    seq = start
++    for word in accesses:
++        text += note(t, tr.NOTE_ACCESS | (seq & 0xFFFF), word)
++        seq += 1
++    if repeat:
++        text += note(t, tr.NOTE_REPEAT | repeat[0], repeat[1])
++    if close:
++        text += note(t, tr.NOTE_CLOSE | n, seq)
++    return text
++
++
++def ring_image(head, entries, repeats=0, n=8, pad=64):
++    body = struct.pack("<IIII", *tr.RING_MAGIC, head, repeats)
++    slots = [(0, 0)] * n
++    for i, (seq, word) in enumerate(entries):
++        slots[i % n] = (seq, word)
++    body += b"".join(struct.pack("<II", *s) for s in slots)
++    return b"\0" * pad + body + b"\0" * pad
++
++
++class Console(unittest.TestCase):
++    def test_real_capture_without_trace(self):
++        log = "[   16.430016] nvidia_rs 0000:01:00.0: Maxwell UVM table bytes=262144\n"
++        log += note(15.9, 0x4D530000, 1)
++        self.assertEqual(tr.console_verdict(tr.parse_console(log))["localization"], "no-trace")
++
++    def test_closed_windows_point_outside(self):
++        log = window(1, 0, [0x01002100]) + window(2, 1, [0x01002100])
++        v = tr.console_verdict(tr.parse_console(log))
++        self.assertEqual(v["localization"], "outside-traced-window")
++
++    def test_open_window_is_at_or_after_last_announced(self):
++        log = window(1, 0, [0x01002100]) + window(2, 1, [0x01002100, 0x01400100], close=False)
++        v = tr.console_verdict(tr.parse_console(log))
++        self.assertEqual(v["localization"], "at-or-after-last-announced")
++        self.assertEqual(v["last_announced"]["offset"], "0x400100")
++        self.assertEqual(v["last_announced"]["site"], "bar0-read")
++
++    def test_gap_degrades_to_window(self):
++        log = note(17, tr.NOTE_OPEN | 1, 0) + note(17, tr.NOTE_ACCESS | 0, 0x01002100)
++        log += note(17, tr.NOTE_ACCESS | 2, 0x01400100)
++        v = tr.console_verdict(tr.parse_console(log))
++        self.assertEqual(v["localization"], "window-only")
++        self.assertEqual(v["gaps"], [{"expected": 1, "found": 2}])
++
++    def test_budget_needs_ring(self):
++        log = window(1, 0, [0x01002100], close=False) + note(17, tr.NOTE_BUDGET | 1, 1)
++        v = tr.console_verdict(tr.parse_console(log))
++        self.assertEqual(v["localization"], "after-budget")
++
++    def test_posted_write_caveat(self):
++        log = window(1, 0, [0x01002100, 0x02400100], close=False)
++        v = tr.console_verdict(tr.parse_console(log))
++        self.assertIn("posted_write_caveat", v)
++
++    def test_abandoned_window_is_not_open(self):
++        log = window(1, 0, [0x01002100], close=False) + note(18, tr.NOTE_ABANDONED | 1, 1)
++        v = tr.console_verdict(tr.parse_console(log))
++        self.assertEqual(v["localization"], "outside-traced-window")
++
++
++class Ring(unittest.TestCase):
++    def test_exact_from_newest_entry(self):
++        image = ring_image(3, [(0, 0x01002100), (1, 0x03012345), (2, 0x04000048)])
++        v = tr.ring_verdict(image, 8, {})
++        self.assertEqual(v["localization"], "ring-exact")
++        self.assertEqual(v["newest"], {"seq": 2, "site": "bar1-read", "offset": "0x48",
++                                       "folded_repeats": 0})
++
++    def test_initial_image_is_ignored(self):
++        self.assertEqual(tr.ring_verdict(ring_image(0, []), 8, {})["localization"], "ring-absent")
++
++    def test_ring_wraps(self):
++        image = ring_image(10, [(i, 0x01000000 | i) for i in range(10)])
++        self.assertEqual(tr.ring_verdict(image, 8, {})["newest"]["seq"], 9)
++
++    def test_posted_write_is_not_exact(self):
++        image = ring_image(1, [(0, 0x02002100)])
++        self.assertEqual(tr.ring_verdict(image, 8, {})["localization"], "ring-posted-write")
++
++    def test_ring_older_than_console_is_rejected(self):
++        image = ring_image(1, [(0, 0x01002100)])
++        v = tr.ring_verdict(image, 8, {"last_announced": {"seq16": 5}})
++        self.assertEqual(v["localization"], "ring-inconsistent")
++
++
++SLOT = 0x2_1234_5200  # a channel's USERD VRAM slot
++
++
++def disc_unit(sample, unit, channel=0x2008, userd=(0, 1), pbdma=None, stop=None,
++              slot=SLOT, t=17.0):
++    """One unit's notes in the kernel's order; `stop` = index of the first missing read."""
++    gp_put, userd_lo, userd_hi, gp_get, gp_fetch, pb_fetch = pbdma or (
++        1, slot & 0xFFFFFFFF, slot >> 32, 0, 0, 0)
++    base = tr.NOTE_DISC | sample << 8 | unit << 4
++    order = [(0, channel)]
++    if channel & tr.CHANNEL_VALID:
++        order += [(10, slot & 0xFFFFFFFF), (11, slot >> 32)]
++        if userd is not None:
++            order += [(8, userd[0]), (9, userd[1])]
++    order += [(1, gp_put), (2, userd_lo), (3, userd_hi), (4, gp_get), (5, gp_fetch),
++              (6, pb_fetch), (7, channel)]
++    text = ""
++    for index, value in order:
++        if stop is not None and index == stop:
++            break
++        text += note(t, base | index, value)
++    return text
++
++
++def disc(*units):
++    return tr.discriminator_verdict(tr.parse_console("".join(units)))
++
++
++class Discriminator(unittest.TestCase):
++    def test_absent(self):
++        self.assertFalse(disc()["present"])
++
++    def test_activation_lb_error_is_not_fetch_evidence(self):
++        log = note(15, tr.NOTE_DISC_ACTIVATION, 0x2100) + note(15, tr.NOTE_DISC_ACTIVATION | 1,
++                                                                0x01000000)
++        v = disc(log)
++        self.assertTrue(v["activation"]["lb_error"])
++        self.assertIn("note", v["activation"])
++
++    def test_activation_read_stalled(self):
++        v = disc(note(15, tr.NOTE_DISC_ACTIVATION, 0x2100))
++        self.assertEqual(v["stalled_read"]["read"], "0x2100")
++
++    def test_ramfc_userd_mismatch(self):
++        bad = (1, 0x1000, 0, 0, 0, 0)
++        v = disc(disc_unit(1, 1, pbdma=bad), disc_unit(2, 1, pbdma=bad))
++        self.assertEqual(v["units"]["1"]["class"], "ramfc-userd-mismatch")
++        self.assertIn("consistent_with", v["units"]["1"])
++
++    def test_gp_put_lags_userd(self):
++        lag = (0, SLOT & 0xFFFFFFFF, SLOT >> 32, 0, 0, 0)
++        v = disc(disc_unit(1, 1, userd=(0, 0x30), pbdma=lag),
++                 disc_unit(2, 1, userd=(0, 0x57), pbdma=lag))
++        u = v["units"]["1"]
++        self.assertEqual(u["class"], "gp-put-lags-userd")
++        self.assertEqual(u["chid"], 8)
++        self.assertEqual(u["changed"], ["userd_gp_put"])
++        self.assertIn("caveat", u)
++
++    def test_fetched_not_consumed(self):
++        fetch = (0x30, SLOT & 0xFFFFFFFF, SLOT >> 32, 0, 1, 0)
++        v = disc(disc_unit(1, 0, channel=0x2000, userd=(0, 0x30), pbdma=fetch),
++                 disc_unit(2, 0, channel=0x2000, userd=(0, 0x30), pbdma=fetch))
++        self.assertEqual(v["units"]["0"]["class"], "fetched-not-consumed")
++
++    def test_put_taken_nothing_fetched(self):
++        idle = (0x30, SLOT & 0xFFFFFFFF, SLOT >> 32, 0, 0, 0)
++        v = disc(disc_unit(1, 0, userd=(0, 0x30), pbdma=idle),
++                 disc_unit(2, 0, userd=(0, 0x30), pbdma=idle))
++        self.assertEqual(v["units"]["0"]["class"], "put-taken-nothing-fetched")
++
++    def test_get_fetch_advancing_with_matching_put_is_progressing(self):
++        # Coordinator review: GET/FETCH 0/1 then 1/2 with PUT matched was "stalled".
++        lo, hi = SLOT & 0xFFFFFFFF, SLOT >> 32
++        v = disc(disc_unit(1, 0, userd=(0, 0x30), pbdma=(0x30, lo, hi, 0, 1, 0)),
++                 disc_unit(2, 0, userd=(1, 0x30), pbdma=(0x30, lo, hi, 1, 2, 0)))
++        u = v["units"]["0"]
++        self.assertEqual(u["class"], "progressing")
++        self.assertEqual(u["changed"], ["GP_FETCH", "GP_GET", "userd_gp_get"])
++
++    def test_pbdma_get_alone_advancing_is_progressing(self):
++        lo, hi = SLOT & 0xFFFFFFFF, SLOT >> 32
++        v = disc(disc_unit(1, 0, userd=(0, 0x30), pbdma=(0x30, lo, hi, 4, 4, 0)),
++                 disc_unit(2, 0, userd=(0, 0x30), pbdma=(0x30, lo, hi, 5, 5, 0)))
++        self.assertEqual(v["units"]["0"]["class"], "progressing")
++
++    def test_progress_wins_over_lagging_put(self):
++        lo, hi = SLOT & 0xFFFFFFFF, SLOT >> 32
++        v = disc(disc_unit(1, 0, userd=(0, 0x30), pbdma=(2, lo, hi, 0, 0, 0)),
++                 disc_unit(2, 0, userd=(2, 0x30), pbdma=(2, lo, hi, 2, 2, 0)))
++        self.assertEqual(v["units"]["0"]["class"], "progressing")
++
++    def test_fetch_moving_without_get_is_ambiguous(self):
++        lo, hi = SLOT & 0xFFFFFFFF, SLOT >> 32
++        v = disc(disc_unit(1, 0, userd=(0, 0x30), pbdma=(0x30, lo, hi, 0, 1, 0)),
++                 disc_unit(2, 0, userd=(0, 0x30), pbdma=(0x30, lo, hi, 0, 2, 0)))
++        u = v["units"]["0"]
++        self.assertEqual(u["class"], "ambiguous")
++        self.assertIn("GP_FETCH", u["why"])
++
++    def test_pb_fetch_or_put_moving_without_get_is_ambiguous(self):
++        lo, hi = SLOT & 0xFFFFFFFF, SLOT >> 32
++        v = disc(disc_unit(1, 0, userd=(0, 0x30), pbdma=(0x30, lo, hi, 0, 0, 0x100)),
++                 disc_unit(2, 0, userd=(0, 0x30), pbdma=(0x30, lo, hi, 0, 0, 0x180)))
++        self.assertEqual(v["units"]["0"]["class"], "ambiguous")
++        v = disc(disc_unit(1, 0, userd=(0, 0x30), pbdma=(0, lo, hi, 0, 0, 0)),
++                 disc_unit(2, 0, userd=(0, 0x30), pbdma=(0x30, lo, hi, 0, 0, 0)))
++        self.assertEqual(v["units"]["0"]["class"], "ambiguous")
++
++    def test_static_rows_must_hold_in_both_samples(self):
++        # PBDMA unchanged; USERD GP_PUT caught up with it only in the second sample.
++        lo, hi = SLOT & 0xFFFFFFFF, SLOT >> 32
++        v = disc(disc_unit(1, 0, userd=(0, 0x30), pbdma=(0x10, lo, hi, 0, 0, 0)),
++                 disc_unit(2, 0, userd=(0, 0x10), pbdma=(0x10, lo, hi, 0, 0, 0)))
++        self.assertEqual(v["units"]["0"]["class"], "ambiguous")
++
++    def test_no_causal_wording(self):
++        lo, hi = SLOT & 0xFFFFFFFF, SLOT >> 32
++        cases = [((0, lo, hi, 0, 0, 0), (0, 0x30)), ((0x30, lo, hi, 0, 1, 0), (0, 0x30)),
++                 ((0x30, lo, hi, 0, 0, 0), (0, 0x30)), ((1, 0x1000, 0, 0, 0, 0), (0, 1))]
++        for pbdma, userd in cases:
++            u = disc(disc_unit(1, 0, userd=userd, pbdma=pbdma),
++                     disc_unit(2, 0, userd=userd, pbdma=pbdma))["units"]["0"]
++            for word in ("stalled", "because", "waiting", "does not see"):
++                self.assertNotIn(word, u["class"] + " " + u["why"])
++
++    def test_one_sample_and_no_channel(self):
++        self.assertEqual(disc(disc_unit(1, 0))["units"]["0"]["class"], "one-sample")
++        v = disc(disc_unit(1, 0, channel=8), disc_unit(2, 0, channel=8))
++        self.assertEqual(v["units"]["0"]["class"], "no-channel")
++
++    def test_channel_switch_is_not_compared(self):
++        log = disc_unit(1, 0, channel=0x2000) + note(17, tr.NOTE_DISC | 1 << 8 | 7, 0x2001)
++        log += disc_unit(2, 0, channel=0x2000)
++        # The second CHANNEL note overrides index 7 of sample 1.
++        self.assertEqual(disc(log)["units"]["0"]["class"], "switched")
++
++    def test_stalled_pbdma_read_agrees_with_access_trace(self):
++        log = window(1, 0, [0x01042120, 0x01042000], close=False)
++        log += disc_unit(1, 1, stop=1, userd=None)
++        notes = tr.parse_console(log)
++        v = tr.discriminator_verdict(notes, tr.console_verdict(notes))
++        self.assertEqual(v["units"]["1"]["class"], "incomplete")
++        self.assertEqual(v["stalled_read"]["read"], "GP_PUT")
++        self.assertEqual(v["stalled_read"]["unit"], 1)
++        self.assertTrue(v["stalled_read"]["access_trace"]["agrees"])
++
++    def test_stalled_userd_pramin_read(self):
++        v = disc(disc_unit(1, 0, stop=8))
++        self.assertEqual(v["stalled_read"]["read"], "USERD_GP_WORDS")
++
++    def test_adapter_error_is_not_a_stall(self):
++        log = disc_unit(1, 0, stop=4) + note(17, tr.NOTE_DISC | 1 << 8 | 0x8000 | 4, 0x56)
++        v = disc(log)
++        self.assertEqual(v["units"]["0"]["missing"]["state"], "adapter-error")
++        self.assertNotIn("stalled_read", v)
++
++
++if __name__ == "__main__":
++    unittest.main()

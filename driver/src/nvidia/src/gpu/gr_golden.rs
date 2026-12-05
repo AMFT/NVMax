@@ -1,0 +1,1326 @@
+//! GV100 FECS golden context initialization: `_nv031734rm` (ctxsw reset),
+//! `_nv031605rm` (FECS bind instance block), `_nv033275rm` (netlist `sw_ctx_load`,
+//! `sw_bundle_init`, `sw_veid_bundle_init`, `sw_method_init` replay), and
+//! `_nv013582rm` mode 2 (FECS WFI golden save).
+//!
+//! Every register offset, bitmask, mailbox clear register (`0x409840` via
+//! `_nv031679rm`), instance operand encoding (`0x8000_0000 | (phys >> 12)` via
+//! `_nv033352rm`), and method class filter (`_nv041172rm`) is verified against
+//! `nv-kernel.o_binary` (580.178.04) and physical GV100 transcript lines
+//! 169469-177468.
+use nv_rs_abi::NvStatus;
+
+pub const GR_STATUS: u32 = 0x40_0700;
+pub const GR_ACTIVITY_PENDING: u32 = 0x40_060c;
+pub const GR_CUR_CTX: u32 = 0x40_9b00;
+pub const PMC_ENABLE: u32 = 0x200;
+pub const PMC_ENABLE_GR: u32 = 1 << 12;
+
+pub const FE_CTXSW_USER_STATE: u32 = 0x40_4170;
+pub const FE_CTXSW_HALT_REG: u32 = 0x40_4154;
+pub const FE_BUNDLE_ADDR: u32 = 0x40_0200;
+pub const FE_BUNDLE_DATA: u32 = 0x40_0204;
+pub const FE_BUNDLE_CONFIG: u32 = 0x40_0208;
+pub const FE_METHOD_ADDR: u32 = 0x40_4488;
+pub const FE_METHOD_DATA: u32 = 0x40_448c;
+pub const GR_CLK_GATE_CTRL: u32 = 0x40_0088;
+
+pub const FECS_METHOD_DATA: u32 = 0x40_9500;
+pub const FECS_METHOD_PUSH: u32 = 0x40_9504;
+pub const FECS_CTXSW_RESET_CTL: u32 = 0x40_9614;
+pub const FECS_MAILBOX0: u32 = 0x40_9800;
+pub const FECS_MAILBOX0_CLEAR: u32 = 0x40_9840;
+pub const FECS_FORCE_CLK: u32 = 0x40_988c;
+pub const GPCCS_FORCE_CLK: u32 = 0x41_a88c;
+pub const BE_FORCE_CLK: u32 = 0x40_8a14;
+
+pub const FECS_METHOD_SAVE: u32 = 0x01;
+pub const FECS_METHOD_BIND: u32 = 0x03;
+pub const FECS_METHOD_GOLDEN_SAVE: u32 = 0x09;
+
+pub const CWD_GPC_TPC_ID_BASE: u32 = 0x40_5870;
+pub const PD_GPC_TPC_ID_BASE: u32 = 0x40_6028;
+pub const CWD_FS: u32 = 0x40_5b00;
+pub const CWD_SM_ID_BASE: u32 = 0x40_5b60;
+pub const CWD_GPC_TPC_SM_ID_BASE: u32 = 0x40_5ba0;
+pub const GPC_UNICAST_BASE: u32 = 0x50_0000;
+pub const GPC_STRIDE: u32 = 0x8000;
+pub const TPC_IN_GPC_BASE: u32 = 0x4000;
+pub const TPC_STRIDE: u32 = 0x800;
+pub const PPC_IN_GPC_BASE: u32 = 0x3000;
+pub const PPC_STRIDE: u32 = 0x200;
+pub const GV100_MAX_SUBCTX: u32 = 64;
+
+pub const SCC_RM_BUNDLE_CB_BASE: u32 = 0x40_8004;
+pub const SCC_RM_BUNDLE_CB_SIZE: u32 = 0x40_8008;
+pub const SCC_RM_PAGEPOOL_BASE: u32 = 0x40_800c;
+pub const SCC_RM_PAGEPOOL: u32 = 0x40_8010;
+pub const GPCS_SWDX_RM_BUNDLE_CB_BASE: u32 = 0x41_8e24;
+pub const GPCS_SWDX_RM_BUNDLE_CB_SIZE: u32 = 0x41_8e28;
+pub const GPCS_GCC_RM_PAGEPOOL_BASE: u32 = 0x41_9004;
+pub const GPCS_GCC_RM_PAGEPOOL: u32 = 0x41_9008;
+pub const GPCS_ATTRIB_CB_BASE: u32 = 0x41_9e00;
+pub const GPCS_ATTRIB_CB_SIZE: u32 = 0x41_9e04;
+
+/// GPU virtual addresses and sizes of the GV100 global GR circular buffers
+/// programmed directly to registers by `_nv033774rm(..., 0)` (Row 9 of `_nv033275rm`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlobalCtxBuffers {
+    /// `BUNDLE_CB` GPU VA (e.g. `0x1_0000_6000`), size `0x3000`.
+    pub bundle_cb_va: u64,
+    pub bundle_cb_size: u32,
+    /// `PAGEPOOL` GPU VA (e.g. `0x1_0020_0000`), size `0x2_0000`.
+    pub pagepool_va: u64,
+    /// `ATTRIBUTE_CB` GPU VA (e.g. `0x1_0100_0000`), size `0x98_2c00`.
+    pub attrib_cb_va: u64,
+    pub attrib_cb_size: u32,
+}
+
+/// Encode the M10 buffer setup from already-mapped, private GPU virtual
+/// addresses and the two PPC partitions. Validate the whole layout before
+/// changing any register.
+pub fn program_m10_global_buffers<I: Io>(
+    io: &mut I,
+    cb: &GlobalCtxBuffers,
+    active_tpcs: u32,
+    partitions: [u32; 2],
+) -> Result<(), NvStatus> {
+    gm107_buffer_settings(cb, active_tpcs, partitions, |reg, value| {
+        io.checked_write32(reg, value)
+    })
+}
+
+/// Build the firmware register/value list for the channel's own mapped
+/// buffers. Only the prefix up to the returned entry count belongs to the list.
+pub fn gm107_channel_buffer_patches(
+    cb: &GlobalCtxBuffers,
+    partitions: super::legacy_activation::Gm107Partitions,
+    entries: &mut [[u32; 2]; 26],
+) -> Result<usize, NvStatus> {
+    let masks = partitions.masks();
+    let mut count = 0;
+    gm107_buffer_settings(cb, masks[0] | masks[1], masks, |reg, value| {
+        let slot = entries.get_mut(count).ok_or(GENERIC)?;
+        *slot = [reg, value];
+        count += 1;
+        Ok(())
+    })?;
+    Ok(count)
+}
+
+/// Prepare an unpublished, group-owned copy of the firmware context. All writes
+/// are byte offsets in the same packed UVM resource. The caller supplies its
+/// assigned GPU VA and a writer that checks each stored word before returning.
+pub fn prepare_gm107_group_image(
+    image_bytes: u64,
+    resource_bytes: u64,
+    gpu_va: u64,
+    partitions: super::legacy_activation::Gm107Partitions,
+    mut store: impl FnMut(u64, u32) -> Result<(), NvStatus>,
+) -> Result<(), NvStatus> {
+    use super::legacy_activation::{Gm107GoldenBacking, Gm107GroupLayout};
+    let layout = Gm107GroupLayout::new(image_bytes, partitions).ok_or(GENERIC)?;
+    if image_bytes < 0xfc
+        || resource_bytes != layout.bytes
+        || gpu_va == 0
+        || gpu_va & 4095 != 0
+        || gpu_va.checked_add(resource_bytes).ok_or(GENERIC)? > 1 << 40
+    {
+        return Err(GENERIC);
+    }
+    let cb = GlobalCtxBuffers {
+        bundle_cb_va: gpu_va + layout.bundle,
+        bundle_cb_size: Gm107GoldenBacking::BUNDLE_BYTES as u32,
+        pagepool_va: gpu_va + layout.page_pool,
+        attrib_cb_va: gpu_va + layout.attributes,
+        attrib_cb_size: partitions.attribute_bytes(),
+    };
+    let masks = partitions.masks();
+    let mut count = 0u32;
+    gm107_buffer_settings(&cb, masks[0] | masks[1], masks, |reg, value| {
+        let offset = layout.patch + 8 * u64::from(count);
+        if offset + 8 > layout.bundle {
+            return Err(GENERIC);
+        }
+        store(offset, reg)?;
+        store(offset + 4, value)?;
+        count += 1;
+        Ok(())
+    })?;
+    // Nouveau gf100_gr_chan_bind, external-firmware path. Set the count last
+    // so an incomplete list is never announced by this operation.
+    let list_va = gpu_va + layout.patch;
+    for (offset, value) in [
+        (0xf4, 0),
+        (0xf8, 0),
+        (0x14, list_va as u32),
+        (0x18, (list_va >> 32) as u32),
+        (0x1c, 1),
+        (0x20, 0),
+        (0x28, 0),
+        (0x2c, 0),
+        (0x10, count),
+    ] {
+        store(offset, value)?;
+    }
+    Ok(())
+}
+
+fn gm107_buffer_settings(
+    cb: &GlobalCtxBuffers,
+    active_tpcs: u32,
+    partitions: [u32; 2],
+    mut emit: impl FnMut(u32, u32) -> Result<(), NvStatus>,
+) -> Result<(), NvStatus> {
+    use super::legacy_activation::Gm107GoldenBacking as Backing;
+    const ATTRIB: u32 = 0xaa0;
+    const ALPHA: u32 = 0x1000;
+    const ATTRIB_CAPACITY: u32 = 0xff0;
+    const ALPHA_CAPACITY: u32 = 0x1800;
+    let Some(layout) = super::legacy_activation::Gm107Partitions::new(active_tpcs, partitions)
+    else {
+        return Err(GENERIC);
+    };
+    let units = active_tpcs.count_ones();
+    if cb.attrib_cb_size != layout.attribute_bytes()
+        || u64::from(cb.bundle_cb_size) != Backing::BUNDLE_BYTES
+    {
+        return Err(GENERIC);
+    }
+    let ranges = [
+        (cb.bundle_cb_va, Backing::BUNDLE_BYTES),
+        (cb.pagepool_va, Backing::PAGE_POOL_BYTES),
+        (cb.attrib_cb_va, u64::from(cb.attrib_cb_size)),
+    ];
+    for (i, &(start, size)) in ranges.iter().enumerate() {
+        let Some(end) = start.checked_add(size) else {
+            return Err(GENERIC);
+        };
+        if start == 0 || start & 0xfff != 0 || end > 1 << 40 {
+            return Err(GENERIC);
+        }
+        for &(other, len) in &ranges[..i] {
+            if start < other + len && other < end {
+                return Err(GENERIC);
+            }
+        }
+    }
+
+    let pool = (cb.pagepool_va >> 8) as u32;
+    let bundle = (cb.bundle_cb_va >> 8) as u32;
+    let size = 0x8000_0000 | (cb.bundle_cb_size >> 8);
+    let attrib = (cb.attrib_cb_va >> 12) as u32;
+    for (reg, value) in [
+        (SCC_RM_PAGEPOOL_BASE, pool),
+        (SCC_RM_PAGEPOOL, 0x8000_0000),
+        (GPCS_GCC_RM_PAGEPOOL_BASE, pool),
+        (GPCS_GCC_RM_PAGEPOOL, 0),
+        (0x4064cc, 0x8000_0000),
+        (0x418e30, 0x8000_0000),
+        (SCC_RM_BUNDLE_CB_BASE, bundle),
+        (SCC_RM_BUNDLE_CB_SIZE, size),
+        (GPCS_SWDX_RM_BUNDLE_CB_BASE, bundle),
+        (GPCS_SWDX_RM_BUNDLE_CB_SIZE, size),
+        (0x4064c8, 0x0180_02c0),
+        (0x418810, 0x8000_0000 | attrib),
+        (0x419848, 0x1000_0000 | attrib),
+        (0x419c2c, 0x1000_0000 | attrib),
+    ] {
+        emit(reg, value)?;
+    }
+    emit(0x405830, ATTRIB << 16 | ALPHA)?;
+    emit(0x4064c4, (ALPHA / 4) << 16 | 0xffff)?;
+    let mut attrib_start = 0;
+    let mut alpha_start = units * ATTRIB_CAPACITY;
+    for (index, mask) in partitions.into_iter().enumerate() {
+        let count = mask.count_ones();
+        if count == 0 {
+            continue;
+        }
+        let base = GPC_UNICAST_BASE + PPC_IN_GPC_BASE + PPC_STRIDE * index as u32;
+        let attrib_entries = count * ATTRIB;
+        emit(base + 0xc0, attrib_entries)?;
+        emit(base + 0xf4, attrib_start)?;
+        emit(base + 0xe4, count * ALPHA)?;
+        emit(base + 0xf8, alpha_start)?;
+        emit(
+            0x418ea0 + 4 * index as u32,
+            (attrib_entries / 3) << 16 | attrib_entries,
+        )?;
+        attrib_start += count * ATTRIB_CAPACITY;
+        alpha_start += count * ALPHA_CAPACITY;
+    }
+    Ok(())
+}
+
+/// Assign GM107 SM IDs in physical TPC order for its single GPC.
+pub fn program_m10_sm_ids<I: Io>(
+    io: &mut I,
+    partitions: super::legacy_activation::Gm107Partitions,
+) -> Result<(), NvStatus> {
+    let [first, second] = partitions.masks();
+    let active = first | second;
+    let count = active.count_ones();
+    let physical_tpcs = (0..5).filter(|tpc| active & (1 << tpc) != 0);
+    for (sm_id, tpc) in physical_tpcs.enumerate() {
+        let base = GPC_UNICAST_BASE + TPC_IN_GPC_BASE + tpc * TPC_STRIDE;
+        let id = sm_id as u32;
+        io.checked_write32(base + 0x698, id)?;
+        io.checked_write32(GPC_UNICAST_BASE + 0xc10 + 4 * tpc, id)?;
+        io.checked_write32(base + 0x088, id)?;
+        io.checked_write32(GPC_UNICAST_BASE + 0xc08, count)?;
+        io.checked_write32(GPC_UNICAST_BASE + 0xc8c, count)?;
+    }
+    for base in [CWD_GPC_TPC_ID_BASE, PD_GPC_TPC_ID_BASE] {
+        io.checked_write32(base, count)?;
+        for offset in [4, 8, 12] {
+            io.checked_write32(base + offset, 0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Single-GPC raster tile map measured on the five-TPC Tesla M10.
+pub fn program_m10_rop_mapping<I: Io>(
+    io: &mut I,
+    partitions: super::legacy_activation::Gm107Partitions,
+) -> Result<(), NvStatus> {
+    let [a, b] = partitions.masks();
+    if a | b != 0x1f {
+        return Err(GENERIC);
+    }
+    // Five active tiles select GPC zero. Each remaining five-bit slot
+    // contains the unused GPC selector (7), up to the 32nd tile.
+    let mut tiles = [0u32; 6];
+    for index in 5..32 {
+        tiles[index / 6] |= 7 << ((index % 6) * 5);
+    }
+    // The common configuration encodes five TPCs and a tile row offset of one.
+    for (config, map, value) in [
+        (0x418bb8, 0x418b08, 0x501),
+        (0x41bfd0, 0x41bf00, 0x0c54_0501),
+        (0x4078bc, 0x40780c, 0x501),
+    ] {
+        io.checked_write32(config, value)?;
+        if config == 0x41bfd0 {
+            io.checked_write32(0x41bfe4, 0x1046_4104)?;
+        }
+        for (index, word) in tiles.iter().enumerate() {
+            io.checked_write32(map + 4 * index as u32, *word)?;
+        }
+    }
+    Ok(())
+}
+
+/// Program the contiguous GM107 topology sequence between buffer setup and bundle init.
+pub fn program_m10_context_topology<I: Io>(
+    io: &mut I,
+    partitions: super::legacy_activation::Gm107Partitions,
+) -> Result<(), NvStatus> {
+    let [first, second] = partitions.masks();
+    // The scheduling split and distribution table were measured for this layout.
+    if [first, second] != [0x15, 0x0a] {
+        return Err(GENERIC);
+    }
+    program_m10_sm_ids(io, partitions)?;
+    program_m10_rop_mapping(io, partitions)?;
+    for slot in 0..32 {
+        let (alpha, beta) = if slot < 20 {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        io.checked_write32(0x406800 + 0x20 * slot, alpha)?;
+        io.checked_write32(0x406c00 + 0x20 * slot, beta)?;
+    }
+    for slot in 0..8 {
+        io.checked_write32(0x4064d0 + 4 * slot, u32::from(slot == 0))?;
+    }
+    io.checked_write32(0x406500, 0)?;
+    io.checked_write32(0x405b00, ((first | second).count_ones() << 8) | 1)
+}
+
+pub const TIMEOUT: NvStatus = NvStatus(0x65);
+pub const GENERIC: NvStatus = NvStatus(0xffff);
+
+const MAX_POLLS: u32 = 200_000;
+
+/// Netlist regions and floorsweep geometry replayed by `_nv033275rm` + `_nv033195rm`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GoldenRegions<'a> {
+    /// Netlist region 4: 8-byte `(addr, data)` pairs (`GRinfo + 0x68/0x70`).
+    pub sw_bundle_init: &'a [u8],
+    /// Netlist region 5: 12-byte `(addr, index, value)` triples (`GRinfo + 0x180/0x188`).
+    pub sw_ctx_load: &'a [u8],
+    /// Netlist region 7: 8-byte `(addr, data)` pairs (`GRinfo + 0x98/0xa0`).
+    pub sw_method_init: &'a [u8],
+    /// Netlist region 0x1c: 8-byte `(addr, data)` pairs (`GRinfo + 0x78/0x80`).
+    pub sw_veid_bundle_init: &'a [u8],
+    /// Per-GPC TPC counts (up to 32 GPCs; unused entries are 0) for `_nv033195rm`.
+    pub gpc_tpc_counts: [u8; 32],
+    /// Active GPC count (`Graphics+c78`) for `CWD_FS` (`0x405b00`).
+    pub gpc_count: u8,
+    /// Total active TPC count (`Graphics+c90`) for `CWD_FS` (`0x405b00`).
+    pub tpc_count: u8,
+}
+
+/// Register and delay provider for golden context creation.
+pub trait Io {
+    fn read32(&mut self, offset: u32) -> u32;
+    fn write32(&mut self, offset: u32, value: u32);
+    fn delay_us(&mut self, microseconds: u32);
+    fn checked_read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        Ok(self.read32(offset))
+    }
+    fn checked_write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.write32(offset, value);
+        Ok(())
+    }
+}
+
+/// `_nv033352rm(gpu, gr, phys_addr, 1)` for `ADDR_FBMEM` (VID_MEM, target = 0):
+/// `0x8000_0000 | ((phys_addr >> 12) & 0x0fff_ffff)`.
+#[inline]
+pub const fn inst_block_word_vidmem(phys_addr: u64) -> u32 {
+    0x8000_0000 | (((phys_addr >> 12) as u32) & 0x0fff_ffff)
+}
+
+/// `_nv041172rm(class_id)`: maps a method-init class ID to its GR class kind:
+/// `0` = 3D, `1` = 2D (`0x902d`), `2` = I2M (`0xa140`/`0xcd40`), `3` = Compute, `4` = unknown.
+pub const fn method_class_kind(class_id: u16) -> u32 {
+    match class_id {
+        0xb097 | 0xb197 | 0xc097 | 0xc197 | 0xc397 | 0xc597 | 0xc697 | 0xc797 | 0xc997 | 0xcb97
+        | 0xcd97 | 0xce97 => 0,
+        0x902d => 1,
+        0xa140 | 0xcd40 => 2,
+        0xb0c0 | 0xb1c0 | 0xc0c0 | 0xc1c0 | 0xc3c0 | 0xc5c0 | 0xc6c0 | 0xc7c0 | 0xc9c0 | 0xcbc0
+        | 0xcdc0 | 0xcec0 => 3,
+        _ => 4,
+    }
+}
+
+/// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
+pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
+    match wait_gr_idle_checked(io) {
+        Ok(()) => NvStatus::OK,
+        Err(status) => status,
+    }
+}
+
+fn wait_gr_idle_checked<I: Io>(io: &mut I) -> Result<(), NvStatus> {
+    for _ in 0..MAX_POLLS {
+        let _ = io.checked_read32(GR_STATUS)?;
+        let cur = io.checked_read32(GR_CUR_CTX)?;
+        let enabled = (io.checked_read32(PMC_ENABLE)? & PMC_ENABLE_GR) != 0;
+        if (cur & 0x8000_0000) == 0 || !enabled {
+            return Ok(());
+        }
+        if (io.checked_read32(GR_ACTIVITY_PENDING)? & 1) == 0 {
+            return Ok(());
+        }
+        io.delay_us(1);
+    }
+    Err(TIMEOUT)
+}
+
+/// `_nv031734rm` (slot `+0xf70`): halt FE ctxsw, force FECS/GPCCS/BE clocks,
+/// assert & release ctxsw reset (`0x409614 = 0x70` -> `0x770`), restore clocks, unhalt FE.
+pub fn ctxsw_reset<I: Io>(io: &mut I) -> NvStatus {
+    io.write32(FE_CTXSW_USER_STATE, 0x12);
+    let mut halted = false;
+    for _ in 0..MAX_POLLS {
+        if (io.read32(FE_CTXSW_USER_STATE) & 0x10) == 0 {
+            halted = true;
+            break;
+        }
+        io.delay_us(1);
+    }
+    if !halted {
+        return TIMEOUT;
+    }
+
+    // Slot +0x1240(1) (_nv031731rm): force FECS/GPCCS/BE clocks on + readback.
+    let v = io.read32(FECS_FORCE_CLK);
+    io.write32(FECS_FORCE_CLK, v | 0x10);
+    let _ = io.read32(FECS_FORCE_CLK);
+    let v = io.read32(GPCCS_FORCE_CLK);
+    io.write32(GPCCS_FORCE_CLK, v | 0x10);
+    let _ = io.read32(GPCCS_FORCE_CLK);
+    let v = io.read32(BE_FORCE_CLK);
+    io.write32(BE_FORCE_CLK, v | 0x10);
+    let _ = io.read32(BE_FORCE_CLK);
+
+    // Slot +0x11a0 (_nv033330rm): ctxsw reset pulse (3 us + readback each).
+    io.write32(FECS_CTXSW_RESET_CTL, 0x70);
+    io.delay_us(3);
+    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+    io.write32(FECS_CTXSW_RESET_CTL, 0x770);
+    io.delay_us(3);
+    let _ = io.read32(FECS_CTXSW_RESET_CTL);
+
+    // Slot +0x1240(0) (_nv031731rm): clear force-clock bit 4 + readback.
+    let v = io.read32(FECS_FORCE_CLK);
+    io.write32(FECS_FORCE_CLK, v & !0x10);
+    let _ = io.read32(FECS_FORCE_CLK);
+    let v = io.read32(GPCCS_FORCE_CLK);
+    io.write32(GPCCS_FORCE_CLK, v & !0x10);
+    let _ = io.read32(GPCCS_FORCE_CLK);
+    let v = io.read32(BE_FORCE_CLK);
+    io.write32(BE_FORCE_CLK, v & !0x10);
+    let _ = io.read32(BE_FORCE_CLK);
+
+    io.write32(FE_CTXSW_USER_STATE, 0x10);
+    for _ in 0..MAX_POLLS {
+        if (io.read32(FE_CTXSW_USER_STATE) & 0x10) == 0 {
+            return NvStatus::OK;
+        }
+        io.delay_us(1);
+    }
+    TIMEOUT
+}
+
+/// Prepare the GM107 firmware for binding an idle, privately owned instance.
+/// The isolated M10 trace pulses reset without the GV100 force-clock writes.
+pub fn gm107_reset_before_bind<I: Io>(io: &mut I) -> Result<(), NvStatus> {
+    fn set_power<I: Io>(io: &mut I, request: u32) -> Result<(), NvStatus> {
+        io.checked_write32(FE_CTXSW_USER_STATE, request)?;
+        for _ in 0..MAX_POLLS {
+            let state = io.checked_read32(FE_CTXSW_USER_STATE)?;
+            if super::legacy_hal::pre_gsp_boot::is_unposted_register(state) {
+                return Err(GENERIC);
+            }
+            if state & 0x10 == 0 {
+                return Ok(());
+            }
+            io.delay_us(1);
+        }
+        Err(TIMEOUT)
+    }
+
+    let pulse = |io: &mut I, value| -> Result<(), NvStatus> {
+        io.checked_write32(FECS_CTXSW_RESET_CTL, value)?;
+        io.delay_us(3);
+        if io.checked_read32(FECS_CTXSW_RESET_CTL)? != value {
+            return Err(GENERIC);
+        }
+        Ok(())
+    };
+
+    let result = set_power(io, 0x12).and_then(|()| {
+        let asserted = pulse(io, 0x70);
+        let released = pulse(io, 0x770);
+        asserted.and(released)
+    });
+    let auto = set_power(io, 0x10);
+    result.and(auto)
+}
+
+/// Start one M10 golden-context bind with the engine exclusively held.
+/// Caller retains the instance on failure: a timeout after submission does
+/// not establish that firmware has stopped using it.
+pub fn gm107_bind_private_instance<I: Io>(io: &mut I, instance: u64) -> Result<(), NvStatus> {
+    if instance == 0 || instance & 0xfff != 0 || instance >= 1 << 40 {
+        return Err(GENERIC);
+    }
+    let current = io.checked_read32(GR_CUR_CTX)?;
+    if super::legacy_hal::pre_gsp_boot::is_unposted_register(current) || current & (1 << 31) != 0 {
+        return Err(GENERIC);
+    }
+    gm107_reset_before_bind(io)?;
+    let status = fecs_bind(io, instance);
+    if status != NvStatus::OK {
+        return Err(status);
+    }
+    let expected = inst_block_word_vidmem(instance);
+    for _ in 0..MAX_POLLS {
+        let current = io.checked_read32(GR_CUR_CTX)?;
+        if current == expected {
+            return Ok(());
+        }
+        if current & (1 << 31) != 0
+            || super::legacy_hal::pre_gsp_boot::is_unposted_register(current)
+        {
+            return Err(GENERIC);
+        }
+        io.delay_us(1);
+    }
+    Err(TIMEOUT)
+}
+
+/// `_nv031605rm`: clears `0x409840 = 0x30`, submits FECS method `0x03` with
+/// `inst_block_word_vidmem(inst_block_phys)`, polls `0x409800` for `0x10` (ok) or `0x21` (fail).
+pub fn fecs_bind<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    fecs_exchange(io, inst_block_phys, FECS_METHOD_BIND, 0x30, 0x10, 0x21)
+}
+
+/// `_nv013582rm` mode 0 (method `0x01`) or mode 2 (method `0x09`):
+/// clears `0x409840 = 0x03`, submits FECS method with `inst_block_word_vidmem(inst_block_phys)`,
+/// polls `0x409800` for `0x01` (ok) or `0x02` (fail).
+pub fn fecs_save<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStatus {
+    fecs_exchange(io, inst_block_phys, method, 0x03, 0x01, 0x02)
+}
+
+fn fecs_exchange<I: Io>(
+    io: &mut I,
+    instance: u64,
+    method: u32,
+    clear: u32,
+    success: u32,
+    failure: u32,
+) -> NvStatus {
+    if instance == 0 || instance & 0xfff != 0 || instance >= 1 << 40 {
+        return GENERIC;
+    }
+    for (reg, value) in [
+        (FECS_MAILBOX0_CLEAR, clear),
+        (FECS_METHOD_DATA, inst_block_word_vidmem(instance)),
+        (FECS_METHOD_PUSH, method),
+    ] {
+        if let Err(status) = io.checked_write32(reg, value) {
+            return status;
+        }
+    }
+    for _ in 0..MAX_POLLS {
+        match io.checked_read32(FECS_MAILBOX0) {
+            Err(status) => return status,
+            Ok(value) if value == success => return NvStatus::OK,
+            Ok(value)
+                if value == failure
+                    || super::legacy_hal::pre_gsp_boot::is_unposted_register(value) =>
+            {
+                return GENERIC
+            }
+            Ok(_) => io.delay_us(1),
+        }
+    }
+    TIMEOUT
+}
+
+/// `_nv013582rm` mode 2: FECS WFI golden save (method `0x09`).
+pub fn fecs_golden_save<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    fecs_save(io, inst_block_phys, FECS_METHOD_GOLDEN_SAVE)
+}
+
+/// Run only under the engine's exclusive lock. After a confirmed golden save,
+/// release the valid bit on our own instance, as in Nouveau's firmware path.
+/// On error the caller must retain the backing and withhold the image.
+pub fn gm107_save_and_release_private_instance<I: Io>(
+    io: &mut I,
+    instance: u64,
+) -> Result<(), NvStatus> {
+    if instance == 0 || instance & 0xfff != 0 || instance >= 1 << 40 {
+        return Err(GENERIC);
+    }
+    let owner = inst_block_word_vidmem(instance);
+    if io.checked_read32(GR_CUR_CTX)? != owner {
+        return Err(GENERIC);
+    }
+    let saved = fecs_golden_save(io, instance);
+    if saved != NvStatus::OK {
+        return Err(saved);
+    }
+    let current = io.checked_read32(GR_CUR_CTX)?;
+    if super::legacy_hal::pre_gsp_boot::is_unposted_register(current) {
+        return Err(GENERIC);
+    }
+    if current & (1 << 31) == 0 {
+        return Ok(());
+    }
+    if current != owner {
+        return Err(GENERIC);
+    }
+    io.checked_write32(GR_CUR_CTX, owner & 0x7fff_ffff)?;
+    let after = io.checked_read32(GR_CUR_CTX)?;
+    if after & (1 << 31) != 0 || super::legacy_hal::pre_gsp_boot::is_unposted_register(after) {
+        return Err(GENERIC);
+    }
+    Ok(())
+}
+
+/// `_nv033702rm`: unloads the scratch context via FECS bind (method `0x03`) +
+/// save/unload (method `0x01`), then clears bit 31 of `0x409b00` (`GR_CUR_CTX`).
+pub fn fecs_unload_ctx<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    let st = fecs_bind(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return st;
+    }
+    let st = fecs_save(io, inst_block_phys, FECS_METHOD_SAVE);
+    let cur = io.read32(GR_CUR_CTX);
+    io.write32(GR_CUR_CTX, cur & 0x7fff_ffff);
+    st
+}
+
+/// `_nv033774rm(..., 0)` + `_nv031689rm` (Rows 9-10 of `_nv033275rm`):
+/// programs global circular buffers (`PAGEPOOL`, `BUNDLE_CB`, `ATTRIBUTE_CB`) and
+/// per-PPC CB sizes directly into PGRAPH registers before `sw_bundle_init`.
+/// Matches `target/trace/b3-bar0.txt` lines 170373-170505.
+pub fn program_global_ctx_buffers<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    cb: &GlobalCtxBuffers,
+) {
+    if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
+        return;
+    }
+    let pagepool_base = (cb.pagepool_va >> 8) as u32;
+    let bundle_base = (cb.bundle_cb_va >> 8) as u32;
+    let bundle_sz_word = 0x8000_0000 | (cb.bundle_cb_size >> 8);
+    let attrib_base = (cb.attrib_cb_va >> 12) as u32;
+    let attrib_sz_word = 0x8000_0000 | (cb.attrib_cb_size >> 7);
+
+    // `_nv033774rm(..., 0)` direct register writes (transcript lines 170373-170389).
+    io.write32(SCC_RM_PAGEPOOL_BASE, pagepool_base);
+    io.write32(SCC_RM_PAGEPOOL, 0x8007_d800);
+    io.write32(GPCS_GCC_RM_PAGEPOOL_BASE, pagepool_base);
+    io.write32(GPCS_GCC_RM_PAGEPOOL, 0);
+    io.write32(SCC_RM_BUNDLE_CB_BASE, bundle_base);
+    io.write32(SCC_RM_BUNDLE_CB_SIZE, bundle_sz_word);
+    io.write32(GPCS_SWDX_RM_BUNDLE_CB_BASE, bundle_base);
+    io.write32(GPCS_SWDX_RM_BUNDLE_CB_SIZE, bundle_sz_word);
+    io.write32(0x40_64c8, 0x0180_1680);
+    io.write32(0x41_8810, 0x8000_0000 | attrib_base);
+    io.write32(0x41_9848, 0x1000_0000 | attrib_base);
+    io.write32(0x41_9c2c, 0x1000_0000 | attrib_base);
+    io.write32(GPCS_ATTRIB_CB_BASE, attrib_base);
+    io.write32(GPCS_ATTRIB_CB_SIZE, attrib_sz_word);
+    io.write32(0x40_5830, 0x480);
+    io.write32(0x40_585c, 0x800);
+    io.write32(0x40_64c4, 0x0200_ffff);
+
+    // `_nv031689rm` -> `_nv031699rm`: per-PPC CB offsets & sizes (3 PPCs per GPC on GV100).
+    let gpc_count = usize::from(regions.gpc_count).min(6);
+    let mut beta_off = 0x1_e000u32;
+    let mut alpha_off = 0u32;
+    let mut ppc_global = 0u32;
+    for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
+        let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
+        let tpc_cnt = usize::from(tpc_cnt_u8);
+        for ppc in 0..3u32 {
+            let ppc_base = gpc_base + PPC_IN_GPC_BASE + ppc * PPC_STRIDE;
+            let ppc_tpcs = if ppc == 0 && tpc_cnt >= 7 { 3u32 } else { 2u32 };
+            io.write32(ppc_base + 0xc0, 0x2730);
+            io.write32(ppc_base + 0xf4, beta_off);
+            io.write32(ppc_base + 0xf0, 0xd80);
+            io.write32(ppc_base + 0xe4, ppc_tpcs * 0x800);
+            io.write32(ppc_base + 0xf8, alpha_off);
+            io.write32(0x41_8ea0 + ppc_global * 4, 0xd80);
+            beta_off += 0x2730;
+            alpha_off += ppc_tpcs * 0xc00;
+            ppc_global += 1;
+        }
+    }
+    io.write32(0x41_81e4, 0x100);
+    io.write32(0x41_befc, 0x100);
+    let v = io.read32(0x41_980c);
+    io.write32(0x41_980c, v | 0x10);
+    let v = io.read32(0x41_be08);
+    io.write32(0x41_be08, v | 0x4);
+}
+
+/// `_nv033196rm` (`_nv033195rm` + `_nv033400rm`/`_nv033409rm` + `_nv033310rm`):
+/// programs per-TPC/GPC SM ID registers, CWD/PD per-GPC TPC counts (`0x405870..0x40587c`,
+/// `0x406028..0x406034`), `CWD_FS` (`0x405b00 = (tpc_count << 8) | gpc_count`),
+/// and CWD SM ID lookup tables (`0x405b60..`, `0x405ba0..0x405bdc`).
+pub fn program_cwd_floorsweep<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
+    if regions.gpc_count == 0 {
+        return;
+    }
+    let gpc_count = usize::from(regions.gpc_count).min(32);
+
+    // `_nv033400rm` -> `_nv033409rm`: program per-GPC/TPC SM IDs.
+    let mut sm_id = 0u32;
+    let mut cwd_sm_words = [0u32; 16];
+    let mut inv_sm_words = [0u32; 16];
+    for (gpc, &tpc_cnt_u8) in regions.gpc_tpc_counts.iter().enumerate().take(gpc_count) {
+        let tpc_cnt = usize::from(tpc_cnt_u8);
+        let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
+        for tpc in 0..tpc_cnt {
+            let tpc_base = gpc_base + TPC_IN_GPC_BASE + (tpc as u32) * TPC_STRIDE;
+            io.write32(tpc_base + 0x608, sm_id);
+            io.write32(gpc_base + 0xc10 + (tpc as u32) * 4, sm_id & 0xff);
+            io.write32(tpc_base + 0x088, sm_id);
+
+            let word = (sm_id / 4) as usize;
+            let lane = (sm_id % 4) * 8;
+            if word < cwd_sm_words.len() {
+                cwd_sm_words[word] |= (((gpc as u32) & 0xf) << 4 | ((tpc as u32) & 0xf)) << lane;
+            }
+            let inv_idx = (tpc >> 2) * gpc_count + gpc;
+            if inv_idx < inv_sm_words.len() {
+                inv_sm_words[inv_idx] |= (sm_id & 0xff) << ((tpc & 3) * 8);
+            }
+            sm_id += 1;
+        }
+    }
+
+    // `_nv033195rm`: CWD and PD per-GPC TPC counts.
+    for word_idx in 0..4usize {
+        let base = word_idx * 8;
+        let mut packed = 0u32;
+        for lane in 0..8usize {
+            let cnt = u32::from(regions.gpc_tpc_counts[base + lane] & 0xf);
+            packed |= cnt << (lane * 4);
+        }
+        io.write32(CWD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
+        io.write32(PD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
+    }
+    io.write32(
+        CWD_FS,
+        (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count),
+    );
+
+    // `_nv033310rm` (slot +0xa80): CWD SM-to-GPC/TPC and inverse GPC/TPC-to-SM tables.
+    let num_sm_words = if sm_id == 0 {
+        0
+    } else {
+        (((sm_id - 1) >> 2) + 1).min(16) as usize
+    };
+    for (i, &w) in cwd_sm_words.iter().enumerate().take(num_sm_words) {
+        io.write32(CWD_SM_ID_BASE + (i as u32) * 4, w);
+    }
+    for (i, &w) in inv_sm_words.iter().enumerate() {
+        io.write32(CWD_GPC_TPC_SM_ID_BASE + (i as u32) * 4, w);
+    }
+}
+
+fn wait_fe_bundle_ready<I: Io>(io: &mut I) -> NvStatus {
+    for _ in 0..MAX_POLLS {
+        match io.checked_read32(GR_STATUS) {
+            Err(error) => return error,
+            Ok(value) if value & 4 == 0 => return NvStatus::OK,
+            Ok(_) => (),
+        }
+        io.delay_us(1);
+    }
+    TIMEOUT
+}
+
+fn replay_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
+    let mut last_data = 0u32;
+    let mut first = true;
+    for chunk in list.as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if first || data != last_data {
+            if let Err(error) = io.checked_write32(FE_BUNDLE_DATA, data) {
+                return error;
+            }
+            last_data = data;
+            first = false;
+        }
+        if let Err(error) = io.checked_write32(FE_BUNDLE_ADDR, addr) {
+            return error;
+        }
+        let st = if (addr as i16) == -0x1f00 {
+            wait_gr_idle(io)
+        } else {
+            wait_fe_bundle_ready(io)
+        };
+        if st != NvStatus::OK {
+            return st;
+        }
+    }
+    NvStatus::OK
+}
+
+/// Replay the M10 catalog's region 4 inside one bundle broadcast window.
+/// Maxwell has no per-VEID broadcast pass. Close the window on timeout too.
+pub fn replay_gm107_bundle<I: Io>(
+    io: &mut I,
+    tables: &super::gr_netlist::Gm107ContextTables<'_>,
+) -> NvStatus {
+    if let Err(error) = io.checked_write32(FE_BUNDLE_CONFIG, 0x8000_0000) {
+        return error;
+    }
+    let replay = replay_bundle_list(io, tables.bundle.as_flattened());
+    let close = io.checked_write32(FE_BUNDLE_CONFIG, 0);
+    if replay != NvStatus::OK {
+        return replay;
+    }
+    if let Err(error) = close {
+        return error;
+    }
+    wait_gr_idle(io)
+}
+
+/// Initialize the GR state of an already bound private M10 context, before FECS save.
+pub fn program_gm107_bound_context<I: Io>(
+    io: &mut I,
+    instance: u64,
+    partitions: super::legacy_activation::Gm107Partitions,
+    buffers: &GlobalCtxBuffers,
+    tables: &super::gr_netlist::Gm107ContextTables<'_>,
+) -> Result<(), NvStatus> {
+    if instance == 0
+        || instance & 0xfff != 0
+        || instance >= 1 << 40
+        || partitions.masks() != [0x15, 0x0a]
+    {
+        return Err(GENERIC);
+    }
+    let owner = inst_block_word_vidmem(instance);
+    if io.checked_read32(GR_CUR_CTX)? != owner {
+        return Err(GENERIC);
+    }
+    wait_gr_idle_checked(io)?;
+    tables.write_direct_context(|reg, value| io.checked_write32(reg, value))?;
+    for (reg, value) in [
+        (0x4041f0, 0x4046),
+        (0x409890, 0x45),
+        (0x4098b0, 0x7f),
+        (0x407000, 0x4041),
+        (0x405bf0, 0x4044),
+    ] {
+        io.checked_write32(reg, value)?;
+    }
+    wait_gr_idle_checked(io)?;
+    let timeout = io.checked_read32(FE_CTXSW_HALT_REG)?;
+    if super::legacy_hal::pre_gsp_boot::is_unposted_register(timeout) {
+        return Err(GENERIC);
+    }
+    io.checked_write32(FE_CTXSW_HALT_REG, 0)?;
+    let setup = (|| {
+        let masks = partitions.masks();
+        program_m10_global_buffers(io, buffers, masks[0] | masks[1], masks)?;
+        // Stock reads these six registers and writes their values back in a
+        // different order on this SKU. Refuse a different starting state.
+        let regs = [0x418c6c, 0x419c00, 0x4064c0, 0x405800, 0x41be08, 0x41980c];
+        let expected = [1, 0x1a, 0x80400280, 0x0f8001bf, 4, 0x10];
+        for (reg, value) in regs.into_iter().zip(expected) {
+            if io.checked_read32(reg)? != value {
+                return Err(GENERIC);
+            }
+        }
+        for index in [5, 4, 2, 3, 0, 1] {
+            io.checked_write32(regs[index], expected[index])?;
+        }
+        program_m10_context_topology(io, partitions)?;
+        wait_gr_idle_checked(io)?;
+        let status = replay_gm107_bundle(io, tables);
+        if status != NvStatus::OK {
+            return Err(status);
+        }
+        Ok(())
+    })();
+    let restore = io.checked_write32(FE_CTXSW_HALT_REG, timeout);
+    setup?;
+    restore?;
+    tables.write_m10_methods(|reg, value| io.checked_write32(reg, value))?;
+    for (reg, bits) in [
+        (0x418800, 1 << 21),
+        (0x41be10, 1 << 23),
+        (0x408804, 1 << 26),
+    ] {
+        let value = io.checked_read32(reg)?;
+        if super::legacy_hal::pre_gsp_boot::is_unposted_register(value) {
+            return Err(GENERIC);
+        }
+        io.checked_write32(reg, value | bits)?;
+    }
+    wait_gr_idle_checked(io)?;
+    if io.checked_read32(GR_CUR_CTX)? != owner {
+        return Err(GENERIC);
+    }
+    Ok(())
+}
+
+/// `_nv033228rm` (slot +0x1148) + `_nv033739rm` (slot +0x1150):
+/// for every `sw_veid_bundle_init` entry with `(addr as i16) != -0x1f00`,
+/// broadcasts `addr | ((veid & 0x3f) << 20)` across all 64 GV100 VEIDs;
+/// for `(addr as i16) == -0x1f00` (`0xe100`), writes `addr` once and waits for GR idle.
+fn replay_veid_bundle_list<I: Io>(io: &mut I, list: &[u8]) -> NvStatus {
+    let mut last_data = 0u32;
+    let mut first = true;
+    for chunk in list.as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if first || data != last_data {
+            io.write32(FE_BUNDLE_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        if (addr as i16) == -0x1f00 {
+            io.write32(FE_BUNDLE_ADDR, addr);
+            let st = wait_gr_idle(io);
+            if st != NvStatus::OK {
+                return st;
+            }
+        } else {
+            for veid in 0..GV100_MAX_SUBCTX {
+                io.write32(FE_BUNDLE_ADDR, addr | ((veid & 0x3f) << 20));
+                let st = wait_fe_bundle_ready(io);
+                if st != NvStatus::OK {
+                    return st;
+                }
+            }
+        }
+    }
+    NvStatus::OK
+}
+
+/// `_nv033275rm`: replays `sw_ctx_load`, global CBs, `sw_bundle_init`,
+/// `sw_veid_bundle_init`, and `sw_method_init` onto the bound Graphics context.
+pub fn replay_init_lists<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    global_cbs: &GlobalCtxBuffers,
+) -> NvStatus {
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // sw_ctx_load (netlist region 5): 12-byte (addr, index, value) triples.
+    for chunk in regions.sw_ctx_load.as_chunks::<12>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let value = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        io.write32(addr, value);
+    }
+
+    // Slot +0xbb0 (_nv033574rm).
+    let r = io.read32(0x41_9bd8);
+    io.write32(0x41_9bd8, (r & 0xffff_f8ff) | 0x300);
+
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // Save & clear 0x404154.
+    let saved_404154 = io.read32(FE_CTXSW_HALT_REG);
+    let _ = io.read32(FE_CTXSW_HALT_REG);
+    io.write32(FE_CTXSW_HALT_REG, 0);
+
+    // Row 9 & 10: `_nv033774rm(..., 0)` global CBs + `_nv031689rm` per-PPC CBs.
+    program_global_ctx_buffers(io, regions, global_cbs);
+
+    // Slot +0xa48 (_nv033196rm -> _nv033195rm): CWD/PD floorsweep + SM ID tables.
+    program_cwd_floorsweep(io, regions);
+
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // Slot +0x1248(0) (_nv033490rm): clear bits 18:17 of 0x400088.
+    let clk = io.read32(GR_CLK_GATE_CTRL);
+    io.write32(GR_CLK_GATE_CTRL, clk & 0xfff9_ffff);
+
+    // Enable bundle broadcast and replay sw_bundle_init + sw_veid_bundle_init.
+    io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
+    let st = replay_bundle_list(io, regions.sw_bundle_init);
+    if st != NvStatus::OK {
+        io.write32(FE_BUNDLE_CONFIG, 0);
+        let clk = io.read32(GR_CLK_GATE_CTRL);
+        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return st;
+    }
+    let st = replay_veid_bundle_list(io, regions.sw_veid_bundle_init);
+    io.write32(FE_BUNDLE_CONFIG, 0);
+    if st != NvStatus::OK {
+        let clk = io.read32(GR_CLK_GATE_CTRL);
+        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return st;
+    }
+
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        let clk = io.read32(GR_CLK_GATE_CTRL);
+        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return st;
+    }
+
+    // Slot +0x1248(1) (_nv033490rm) & restore 0x404154.
+    let clk = io.read32(GR_CLK_GATE_CTRL);
+    io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+    io.write32(FE_CTXSW_HALT_REG, saved_404154);
+
+    // sw_method_init (netlist region 7): 8-byte (addr, data) pairs.
+    let mut last_data = 0u32;
+    let mut first = true;
+    for chunk in regions.sw_method_init.as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if method_class_kind(addr as u16) == 4 {
+            continue;
+        }
+        if first || data != last_data {
+            io.write32(FE_METHOD_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        io.write32(FE_METHOD_ADDR, addr | 0x8000_0000);
+    }
+
+    // Slot +0x1008 (_nv031591rm) post-init enables observed in GV100 transcript.
+    let r = io.read32(0x41_8800);
+    io.write32(0x41_8800, r | 0x20_0000);
+    let r = io.read32(0x41_be10);
+    io.write32(0x41_be10, r | 0x80_0000);
+    let r = io.read32(0x40_8804);
+    io.write32(0x40_8804, r | 0x400_0000);
+
+    wait_gr_idle(io)
+}
+
+/// Diagnostic outcome of [`create_golden_diag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoldenOutcome {
+    pub status: NvStatus,
+    /// Step where execution stopped (or `7` on full completion):
+    /// `1` = pre-idle, `2` = ctxsw_reset, `3` = fecs_bind, `4` = replay_init_lists,
+    /// `5` = fecs_golden_save, `6` = fecs_unload_ctx, `7` = post-idle / done.
+    pub step: u32,
+    pub fecs_mailbox0: u32,
+    pub gr_status: u32,
+}
+
+/// Complete GV100 golden context creation sequence with per-step diagnostics.
+pub fn create_golden_diag<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    regions: &GoldenRegions<'_>,
+    global_cbs: &GlobalCtxBuffers,
+) -> GoldenOutcome {
+    let finish = |io: &mut I, status: NvStatus, step: u32| GoldenOutcome {
+        status,
+        step,
+        fecs_mailbox0: io.read32(FECS_MAILBOX0),
+        gr_status: io.read32(GR_STATUS),
+    };
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return finish(io, st, 1);
+    }
+    let st = ctxsw_reset(io);
+    if st != NvStatus::OK {
+        return finish(io, st, 2);
+    }
+    let st = fecs_bind(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return finish(io, st, 3);
+    }
+    let st = replay_init_lists(io, regions, global_cbs);
+    if st != NvStatus::OK {
+        return finish(io, st, 4);
+    }
+    let st = fecs_golden_save(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return finish(io, st, 5);
+    }
+    // `_nv033702rm`: unload scratch context and clear GR_CUR_CTX valid bit 31.
+    let st = fecs_unload_ctx(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return finish(io, st, 6);
+    }
+    let st = wait_gr_idle(io);
+    finish(io, st, 7)
+}
+
+/// Complete GV100 golden context creation sequence:
+/// 1. `wait_gr_idle`
+/// 2. `ctxsw_reset` (`_nv031734rm`)
+/// 3. `fecs_bind` (`_nv031605rm`)
+/// 4. `replay_init_lists` (`_nv033275rm`)
+/// 5. `fecs_golden_save` (`_nv013582rm` mode 2)
+/// 6. `fecs_unload_ctx` (`_nv033702rm`)
+/// 7. `wait_gr_idle`
+///
+/// The caller must have initialized `inst_block_phys` with a valid GV100 V2 page directory
+/// (`0x200/0x204`, `0x208`, `0x298/0x2a0..`) mapping the target VRAM context buffer at a GPU VA,
+/// committed `NV_RAMIN_ENGINE_WFI_PTR_LO/HI` (`0x210/0x214`) to `(va & !0xfff) | 4` (`MODE_VIRTUAL`),
+/// set `RAMFC + 0xac |= 0x1_0000`, flushed the MMU TLB, and written `1` to `ctx_buf + 0x1c`.
+pub fn create_golden<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    regions: &GoldenRegions<'_>,
+) -> NvStatus {
+    create_golden_diag(io, inst_block_phys, regions, &GlobalCtxBuffers::default()).status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    extern crate std;
+    use std::vec::Vec;
+
+    struct FakeGr {
+        writes: Vec<(u32, u32)>,
+        last_fecs_method: u32,
+        fail_save: bool,
+    }
+
+    impl FakeGr {
+        fn new() -> Self {
+            Self {
+                writes: Vec::new(),
+                last_fecs_method: 0,
+                fail_save: false,
+            }
+        }
+    }
+
+    impl Io for FakeGr {
+        fn read32(&mut self, offset: u32) -> u32 {
+            match offset {
+                GR_STATUS => 0,
+                GR_CUR_CTX => 0x807f_db90,
+                PMC_ENABLE => PMC_ENABLE_GR,
+                GR_ACTIVITY_PENDING => 0,
+                FE_CTXSW_USER_STATE => 0,
+                FE_CTXSW_HALT_REG => 0x1800,
+                GR_CLK_GATE_CTRL => 0xfe07_bfe7,
+                FECS_MAILBOX0 => match self.last_fecs_method {
+                    FECS_METHOD_BIND => 0x10,
+                    FECS_METHOD_GOLDEN_SAVE | FECS_METHOD_SAVE => {
+                        if self.fail_save {
+                            0x02
+                        } else {
+                            0x01
+                        }
+                    }
+                    _ => 0,
+                },
+                _ => 0,
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) {
+            self.writes.push((offset, value));
+            if offset == FECS_METHOD_PUSH {
+                self.last_fecs_method = value;
+            }
+        }
+        fn delay_us(&mut self, _microseconds: u32) {}
+    }
+
+    #[test]
+    fn inst_block_word_matches_gv100_transcript() {
+        // Observed [T]: instance block 0x7_fdb9_0000 -> 0x807f_db90.
+        assert_eq!(inst_block_word_vidmem(0x7_fdb9_0000), 0x807f_db90);
+    }
+
+    #[test]
+    fn method_class_kind_matches_nv041172rm() {
+        assert_eq!(method_class_kind(0xc397), 0); // Volta 3D
+        assert_eq!(method_class_kind(0x902d), 1); // 2D
+        assert_eq!(method_class_kind(0xa140), 2); // I2M
+        assert_eq!(method_class_kind(0xc3c0), 3); // Volta Compute
+        assert_eq!(method_class_kind(0x1234), 4); // Unknown
+    }
+
+    #[test]
+    fn create_golden_emits_exact_fecs_and_list_sequence() {
+        let mut ctx_load = [0u8; 12];
+        ctx_load[0..4].copy_from_slice(&0x40_5000u32.to_le_bytes());
+        ctx_load[8..12].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+
+        let mut bundle = [0u8; 16];
+        bundle[0..4].copy_from_slice(&0x0001_0004u32.to_le_bytes());
+        bundle[4..8].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+        bundle[8..12].copy_from_slice(&0x0001_0008u32.to_le_bytes());
+        bundle[12..16].copy_from_slice(&0x1111_2222u32.to_le_bytes()); // same data -> deduped
+
+        let mut methods = [0u8; 16];
+        methods[0..4].copy_from_slice(&0x0001_c3c0u32.to_le_bytes());
+        methods[4..8].copy_from_slice(&0x5555_6666u32.to_le_bytes());
+        methods[8..12].copy_from_slice(&0x0001_1234u32.to_le_bytes()); // unknown class -> skipped
+        methods[12..16].copy_from_slice(&0x7777_8888u32.to_le_bytes());
+
+        let mut veid_bundle = [0u8; 16];
+        veid_bundle[0..4].copy_from_slice(&0x0001_000cu32.to_le_bytes()); // normal -> 64 VEIDs
+        veid_bundle[4..8].copy_from_slice(&0x3333_4444u32.to_le_bytes());
+        veid_bundle[8..12].copy_from_slice(&0x0001_e100u32.to_le_bytes()); // 0xe100 -> once + wait_idle
+        veid_bundle[12..16].copy_from_slice(&0x0200_0001u32.to_le_bytes());
+
+        let mut gpc_tpc_counts = [0u8; 32];
+        gpc_tpc_counts[..6].copy_from_slice(&[7, 7, 7, 6, 7, 6]);
+        let regions = GoldenRegions {
+            sw_bundle_init: &bundle,
+            sw_ctx_load: &ctx_load,
+            sw_method_init: &methods,
+            sw_veid_bundle_init: &veid_bundle,
+            gpc_tpc_counts,
+            gpc_count: 6,
+            tpc_count: 40,
+        };
+        let global_cbs = GlobalCtxBuffers {
+            bundle_cb_va: 0x1_0000_6000,
+            bundle_cb_size: 0x3000,
+            pagepool_va: 0x1_0020_0000,
+            attrib_cb_va: 0x1_0100_0000,
+            attrib_cb_size: 0x98_2c00,
+        };
+        let mut gr = FakeGr::new();
+        let out = create_golden_diag(&mut gr, 0x7_fdb9_0000, &regions, &global_cbs);
+        assert_eq!(out.status, NvStatus::OK);
+        assert_eq!(out.step, 7);
+
+        // Verify global circular buffers (_nv033774rm + _nv031689rm).
+        assert!(gr.writes.contains(&(SCC_RM_BUNDLE_CB_BASE, 0x0100_0060)));
+        assert!(gr.writes.contains(&(SCC_RM_BUNDLE_CB_SIZE, 0x8000_0030)));
+        assert!(gr.writes.contains(&(SCC_RM_PAGEPOOL_BASE, 0x0100_2000)));
+        assert!(gr.writes.contains(&(SCC_RM_PAGEPOOL, 0x8007_d800)));
+        assert!(gr.writes.contains(&(GPCS_ATTRIB_CB_BASE, 0x0010_1000)));
+        assert!(gr.writes.contains(&(GPCS_ATTRIB_CB_SIZE, 0x8001_3058)));
+        assert!(gr.writes.contains(&(0x50_30c0, 0x2730)));
+        assert!(gr.writes.contains(&(0x50_30f4, 0x1_e000)));
+
+        // Verify FECS bind uses 0x409840 = 0x30 and 0x807fdb90.
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x30)));
+        assert!(gr.writes.contains(&(FECS_METHOD_DATA, 0x807f_db90)));
+        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_BIND)));
+        // Verify sw_ctx_load write.
+        assert!(gr.writes.contains(&(0x40_5000, 0xdead_beef)));
+        // Verify CWD floorsweep + SM ID tables (_nv033195rm + _nv033409rm + _nv033310rm).
+        assert!(gr.writes.contains(&(CWD_GPC_TPC_ID_BASE, 0x0067_6777)));
+        assert!(gr.writes.contains(&(CWD_FS, (40 << 8) | 6)));
+        assert!(gr.writes.contains(&(CWD_SM_ID_BASE, 0x0302_0100)));
+        assert!(gr.writes.contains(&(CWD_GPC_TPC_SM_ID_BASE, 0x0302_0100)));
+        // Verify sw_veid_bundle_init broadcasts 64 VEIDs for non-0xe100 + 1 write for 0xe100.
+        let veid_writes = gr
+            .writes
+            .iter()
+            .filter(|&&(a, v)| a == FE_BUNDLE_ADDR && (v & 0xffff) == 0x000c)
+            .count();
+        assert_eq!(veid_writes, 64);
+        assert!(gr
+            .writes
+            .contains(&(FE_BUNDLE_ADDR, 0x0001_000c | (63 << 20))));
+        assert!(gr.writes.contains(&(FE_BUNDLE_ADDR, 0x0001_e100)));
+        // Verify bundle data written once for sw_bundle_init (deduped) + twice for sw_veid_bundle_init.
+        let bundle_data_writes = gr
+            .writes
+            .iter()
+            .filter(|&&(a, _)| a == FE_BUNDLE_DATA)
+            .count();
+        assert_eq!(bundle_data_writes, 3);
+        assert!(gr.writes.contains(&(FE_BUNDLE_ADDR, 0x0001_0004)));
+        assert!(gr.writes.contains(&(FE_BUNDLE_ADDR, 0x0001_0008)));
+        // Verify valid method written with bit 31 set, unknown class skipped.
+        assert!(gr.writes.contains(&(FE_METHOD_ADDR, 0x8001_c3c0)));
+        assert!(!gr
+            .writes
+            .iter()
+            .any(|&(a, v)| a == FE_METHOD_ADDR && (v & 0xffff) == 0x1234));
+        // Verify 0x404154 restored to 0x1800.
+        assert!(gr.writes.contains(&(FE_CTXSW_HALT_REG, 0x1800)));
+        // Verify FECS golden save (0x09) and unload (_nv033702rm: 0x01 + GR_CUR_CTX bit 31 cleared).
+        assert!(gr.writes.contains(&(FECS_MAILBOX0_CLEAR, 0x03)));
+        assert!(gr
+            .writes
+            .contains(&(FECS_METHOD_PUSH, FECS_METHOD_GOLDEN_SAVE)));
+        assert!(gr.writes.contains(&(FECS_METHOD_PUSH, FECS_METHOD_SAVE)));
+        assert!(gr.writes.contains(&(GR_CUR_CTX, 0x007f_db90)));
+    }
+
+    #[test]
+    fn fecs_golden_save_reports_failure() {
+        let mut gr = FakeGr::new();
+        gr.fail_save = true;
+        let st = create_golden(&mut gr, 0x7_fdb9_0000, &GoldenRegions::default());
+        assert_eq!(st, GENERIC);
+    }
+}

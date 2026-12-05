@@ -1,0 +1,8 @@
+This reconstruction includes data derived from the supplied NVIDIA580.178.04
+package and interface definitions from its matching open-kernel source tag.
+Source identities and hashes are retained with the ABI fixtures and reports.
+The supported-product metadata license is in licenses/supported-gpus.txt.
+NVIDIA class headers used by the external C oracle retain their original
+copyright notices in the evidence tree. They are not copied into this project.
+The kernel C shim declares GPL licensing. This repository does not contain
+NVIDIA's proprietary RM object, libcuda, or firmware binaries.

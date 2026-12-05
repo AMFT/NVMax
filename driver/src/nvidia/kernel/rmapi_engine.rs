@@ -256,6 +256,8 @@ const GM107_DIAG_SERVICE_BREADCRUMBS: bool = true;
 /// Phase 1 diagnosis: `true` applies every stock GM107 FIFO write except the 0x2a04
 /// period (single-variable split). Not stock behavior; `false` keeps stock L304950.
 const GM107_DIAG_KEEP_FB_TIMEOUT: bool = true;
+/// The section 4L baseline is `false`; the floorsweep trial build is `true`.
+const GM107_FLOORSWEEP: bool = true;
 const TSG_PREEMPT_REG: u64 = 0x2634;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
@@ -401,6 +403,7 @@ pub struct LiveEngine {
     /// Top-down internal VRAM allocator (instance blocks, dummy page, runlists).
     gm107_page_owners: [u64; 256],
     gm107_fifo_settings: Option<nv_rs_core::fifo::gm107::FifoSettings>,
+    gm107_floorsweep: nv_rs_core::fifo::gm107::FloorsweepState,
     gm107_owned_ce_bits: u32,
     gm107_userd_binding: Option<nv_rs_core::mmu::gm107_bar1::UserdBinding>,
     gm107_userd_tables: Option<nv_rs_core::gpu::legacy_activation::UserdTables>,
@@ -517,6 +520,7 @@ impl LiveEngine {
             gm107_scratch_may_be_current: false,
             gm107_page_owners: [0; 256],
             gm107_fifo_settings: None,
+            gm107_floorsweep: nv_rs_core::fifo::gm107::FloorsweepState::new(),
             gm107_owned_ce_bits: 0,
             gm107_userd_binding: None,
             vram_cursor: 0x7_fd00_0000,
@@ -2538,10 +2542,40 @@ impl LiveEngine {
         } else {
             nv_rs_core::fifo::gm107::FbTimeout::Stock
         };
-        self.gm107_fifo_settings.insert(saved).apply_with(&mut io, base, fb)
+        let floorsweep = if GM107_FLOORSWEEP {
+            Some(&mut self.gm107_floorsweep)
+        } else {
+            None
+        };
+        self.gm107_fifo_settings
+            .insert(saved)
+            .apply_with(&mut io, base, fb, floorsweep)?;
+        if GM107_FLOORSWEEP {
+            // Proof that the block ran, plus the geometry it computed. Without
+            // these a run cannot tell "the block did not help" apart from
+            // "the block never executed": the standalone half captures no
+            // MMIO, so nothing else in its artifacts can answer that.
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4d56_0001, self.gm107_floorsweep.gpcs);
+                nv_rs_bringup_note(self.pci, 0x4d56_0002, self.gm107_floorsweep.total);
+                nv_rs_bringup_note(self.pci, 0x4d56_0003, self.gm107_floorsweep.row_offset);
+                nv_rs_bringup_note(self.pci, 0x4d56_0004, self.gm107_floorsweep.share);
+                nv_rs_bringup_note(self.pci, 0x4d56_0005, self.gm107_floorsweep.written as u32);
+            }
+        }
+        Ok(())
     }
 
     fn release_gm107_userd(&mut self) -> bool {
+        // Runs first, so a refused FifoSettings restore cannot leave the
+        // floorsweep registers programmed. A no-op when the block never ran.
+        if self
+            .gm107_floorsweep
+            .restore(&mut Gm107Bar1Registers(self.pci))
+            .is_err()
+        {
+            return false;
+        }
         if let Some(settings) = self.gm107_fifo_settings.as_mut() {
             if settings.restore(&mut Gm107Bar1Registers(self.pci)).is_err() { return false }
             self.gm107_fifo_settings = None;

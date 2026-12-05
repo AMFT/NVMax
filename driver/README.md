@@ -1,6 +1,6 @@
 # `driver/` — the Rust driver, Maxwell port
 
-**This directory is a delta, not a complete driver.** It contains the 64 files under
+**This directory is a delta, not a complete driver.** It contains the 65 files under
 `src/` that differ between the upstream fork point and the crew's newest committed state.
 Copy it over an NVDriver checkout at the fork point to obtain that state; see
 `docs/00-provenance-and-scope.md`.
@@ -8,14 +8,14 @@ Copy it over an NVDriver checkout at the fork point to obtain that state; see
 | | |
 |---|---|
 | Upstream fork point | `f002da37b2975830c6b7dabfac14ca219a631558` (nvdriver/nvdriver) |
-| Exported tip | `883ccf973f9a38d0ddb906fe3d76dd834fcbded4` (2026-12-05) |
+| Exported tip | `397494bfbbaec7e75dfd3c7afabba913eb247a68` (2026-12-05 11:03 CST) |
 | Layout | upstream paths preserved: `src/nvidia/src/…`, `src/nvidia/kernel/…`, `src/nvidia/tests/…` |
 
 ## Composition
 
 | Path | Files | What lives there |
 |---|---|---|
-| `src/nvidia/src/` | 44 | The driver proper: GM107 FIFO and channel construction (`fifo/`, `rmapi/`), MMU and VA-space work (`mmu/`, `uvm/`), GPU/board bring-up (`gpu/`), and the register-level models. |
+| `src/nvidia/src/` | 45 | The driver proper: GM107 FIFO and channel construction (`fifo/`, `rmapi/`), MMU and VA-space work (`mmu/`, `uvm/`), GPU/board bring-up (`gpu/`), and the register-level models. |
 | `src/nvidia/kernel/` | 14 | The kernel-side glue: RM API engine and node handling, adapter start, UVM interface FFI, and the runlist/instance paths the identity instrumentation hooks. |
 | `src/nvidia/tests/` | 5 | Hardware and oracle tests for the Maxwell paths (cold board, FECS handshake, native UVM, GR netlist). |
 | `src/nvidia/Makefile` | 1 | Build glue changed by the port. |
@@ -29,6 +29,9 @@ Copy it over an NVDriver checkout at the fork point to obtain that state; see
 - **Per-channel identity instrumentation** (`aff4fe1`) — identity records emitted from the RM
   path that actually builds and submits runlist entries, rather than the GV100-only paths
   instrumented earlier. See `docs/03-paired-identity-capture-and-pairing-table.md`.
+- **The stock GM107 GR floorsweep block** (`a1035c6`) behind a single `GM107_FLOORSWEEP`
+  variable, plus geometry notes (`397494b`) that let a run prove the block executed. The line is
+  closed negative — see `docs/12-gm107-floorsweep-block.md`.
 - A preserved pre-existing GM107 GR-FIFO register-list change (`542d123`), whose original
   authorship could not be established.
 

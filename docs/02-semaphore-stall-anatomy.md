@@ -337,12 +337,16 @@ Stated plainly, in descending order of how much it would matter if resolved:
 3. **Whether the graphics MMU control mirror, the framebuffer-partition registers, or the floorsweep
    block is causal.** Each is a clean, isolated, single-variable trial that has been ranked but not
    executed — with one exception: the `0x418880` trial has been executed and produced a clean negative.
+   Since this was written the **floorsweep block has been implemented, executed on the die, and closed
+   negative**: it wrote the same nine registers with the same values stock writes, and every stall
+   observable stayed byte-identical. See *12-gm107-floorsweep-block.md*.
 4. **The identity of the channel instance the graphics pushbuffers' releases were issued against.**
    The available captures did not record USERD addresses, instance-page contents, RAMFC images, or raw
    runlist words, so this question was untestable from the existing artifacts. A paired identity
    capture was designed and executed for exactly this purpose; it did not achieve its intended purpose
-   because of defects in the crew's own instrumentation. See
-   *03-paired-identity-capture-and-pairing-table.md*.
+   because of defects in the crew's own instrumentation. A later authorized re-run on **2026-12-05**
+   did exercise the corrected instrumentation successfully, so the question is now testable from a
+   fresh capture. See *03-paired-identity-capture-and-pairing-table.md* §10.
 5. **Whether the newer-chip load sequence applies to GM107 at all.** The `0x418880` result is a
    standing warning that a value from that sequence can be simply wrong for GM107, so any port of
    `0x400124` / `0x503018` must be validated against the stock GM107 buffer rather than assumed.
@@ -376,6 +380,53 @@ contention rather than the earlier pathology: the `D`-state PID set changes on e
 polls complete and return new PIDs, and there is no accumulation **[O]**. A literal health check that
 flags any `D` state is therefore over-sensitive; it needs to distinguish transient `D` from
 permanently-stuck `D` (growing elapsed time plus monotonic accumulation) to be useful **[A]**.
+
+---
+
+## 10. What the 2026-12-05 runs added
+
+Two runs on 2026-12-05 sharpen this anatomy without changing its conclusion **[T]**. Both are on the
+same die, same client, same cubin and seed as every earlier run.
+
+**The command is fetched and never retired.** In the standalone half of the paired capture
+(`20261205-093426-592658`) every CUDA call returned success — `cuInit`, `cuCtxCreate`,
+`cuModuleLoad`, `cuLaunchKernel`, `cuCtxSynchronize`, `cuMemcpyDtoH` all `status=0` — and the kernel
+was genuinely submitted:
+
+```
+STOCK phase=before_launch command_ok=1 command=0107 flush=00048800
+unit0 channel=00002000 put=0000000a get=00000009 fetch=0000000a
+```
+
+That triple is **identical at all six phases** — `after_context`, `before_launch`, `after_launch`,
+`before_sync`, `after_sync`, `after_download`. `put=0xa`, `get=0x9`, `fetch=0xa`: one command is
+outstanding from before the launch until after the download, and `get` never advances. The semaphore
+never signals either: `ff70=00000001`, `fff0=00000000` at all six phases. The download consequently
+returns the untouched output buffer — all 64 words zero. Note that `command=0107` and
+`flush=00048800` are present, so the flush page and bus mastering from
+*01-phase1-flush-page-and-bus-mastering.md* are in effect.
+
+**`cuCtxSynchronize` reports success without the work having completed.** It returned 0 while the
+command was still unretired and the semaphore still unsignalled. That is a finding about the
+standalone driver's synchronisation path, not about the harness.
+
+**The teardown refusal is correct behaviour.** The idle teardown emits `4d430013` as
+`fffffff0` (= −16, `EBUSY`) because the engine had an unretired command and so was not idle;
+`NV_RS_VFIO_RMMOD_FAIL` followed and the guest run returned 1.
+
+**The stage of the failure has moved.** Against the 2026-12-02 evidence — `cuInit` returning 100
+(`NV_ERR_NOT_SUPPORTED`), nothing ever submitted, engine idle so teardown succeeded — the driver now
+submits and fetches a real launch, and the 0/64 symptom occurs one stage later: *kernel launched,
+never retired*. The teardown `EBUSY` is a consequence of that progress, not a regression.
+
+**Floorsweep is excluded.** A stock-matching GM107 floorsweep block was implemented, executed on the
+die and closed negative — see *12-gm107-floorsweep-block.md*. That negative narrows the stall's
+location: the command is fetched by GR (`fetch = put`) and never retired (`get` stuck at `0x9`), with
+the semaphore never signalled and `cuCtxSynchronize` returning 0 regardless, which points downstream
+of floorsweep — toward the retirement/semaphore path rather than GR partitioning **[I]**.
+
+Artifacts for these runs are **not in this repository**; `evidence/README.md` lists the tags and
+outcomes.
 
 ---
 

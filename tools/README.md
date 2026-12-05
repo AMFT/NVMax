@@ -26,8 +26,9 @@ Two provenance groups are kept apart on purpose:
 to the identity guest command, the sampler gained a constructor that prints its own loaded
 path, and the guest side now exits unless that banner appears in the client log. Those fixes
 were made after the capture that ran on 2026-12-04 missed its purpose — see
-`docs/03-paired-identity-capture-and-pairing-table.md`. **The corrected harness has not been
-run**; the re-run is authorized but had not happened at publication.
+`docs/03-paired-identity-capture-and-pairing-table.md`. **The corrected harness has since been run**,
+on 2026-12-05: all twelve identity conditions were present and `identity_rc=0`, so both instrumentation
+defects are closed as fixed. See `docs/03-…` §10.
 
 ## Capture tooling — `capture/`
 

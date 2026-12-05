@@ -11,7 +11,8 @@ sampler outputs, and the crew's own per-run write-ups.
 **What is not:** raw multi-megabyte guest MMIO traces and full guest console logs. Those
 stay in the project's private evidence store. Where a row below says "artifacts not in this
 repository", the run is real and its result is quoted, but its raw files were not available
-for publication.
+for publication. **The four 2026-12-05 runs are in that category** — their artifacts live in
+the build tree on the test host, and only their tags and measured outcomes are recorded here.
 
 Unless stated otherwise, the workload is the same `native-hello-words` client, `sm_50`
 cubin and seed `8675309` across every run, so results are directly comparable.
@@ -33,6 +34,10 @@ cubin and seed `8675309` across every run, so results are directly comparable.
 | `20261204-160955-3793070` | 2026-12-04 | standalone Rust, isolated graphics MMU control correction (`0x418880` 1 → 0) | Closed a genuine divergence, confirmed by readback — and changed nothing else: all 13 register readbacks and all 12 CHID instance/status words are byte-identical to `155605`. Still 0/64; copy CHID 8 still waits on release 7. A clean negative result, not an inconclusive one. |
 | `20261204-210114-4076924` | 2026-12-04 | stock 580.178.04 — identity capture, stock half | Trial passed (`STOCK_RUN_RC=0`), 60 consecutive clean quiet samples, restoration verified. The sampler emitted 114 `MAP` and 24 `MAPW` mapping lines. |
 | `20261204-210411-4079333` | 2026-12-04 | standalone Rust — identity capture, standalone half | Completed, but **did not achieve its purpose**: the CUDA log has 6 `STOCK`, 6 `SEM` and 144 `PB` lines and **0 `MAP`, 0 `MAPW`** — the guest ran the previous trial's sampler, so the run contains no identity records and no client-mapping enumeration. The 64-word readback assert failed as in every prior standalone trial (0/64). A partial pairing table was built from pre-existing driver notes instead. See `docs/03-paired-identity-capture-and-pairing-table.md`. |
+| `20261205-093139-590419` | 2026-12-05 | stock 580.178.04 — identity capture, stock half (re-run) | Trial passed: `guest_run_rc=0`, `rmmod_ok=true`, `clean_unload=true`, **64/64** words verified, `elapsed_ms` 29163.6. |
+| `20261205-093426-592658` | 2026-12-05 | standalone Rust — identity capture, standalone half (re-run) | **The corrected instrumentation worked**: all twelve identity conditions present, all eight record kinds emitted, `identity_rc=0`. The driver still failed — `guest_run_rc=1`, **0/64** every word zero, `put/get/fetch` = `0xa`/`0x9`/`0xa` at all six phases, semaphore `ff70=1` / `fff0=0` at all six, teardown note `4d430013` = `fffffff0` (`EBUSY`), `NV_RS_VFIO_RMMOD_FAIL`. |
+| `20261205-103534-663861` | 2026-12-05 | standalone Rust — floorsweep block, first trial (module `082286ba…`) | No observable change from the baseline, and **not** recordable as a negative: no artifact for this tag contains an MMIO line, so the block's execution was unevidenced. |
+| `20261205-105741-690326` | 2026-12-05 | standalone Rust — floorsweep note build (module `c6c2d9e1…`) | **The block executed**: five bring-up notes record `gpcs=1`, `total=5`, `row_offset=1`, `share=0x19999a`, `written=9`, and the nine registers carry exactly the values stock writes. Every stall observable is identical to the baseline — **closed negative**. See `docs/12-gm107-floorsweep-block.md`. |
 
 ### Graphics GR-FIFO correction (tag not recorded in the material available for this index)
 

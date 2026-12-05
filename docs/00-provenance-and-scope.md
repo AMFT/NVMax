@@ -30,11 +30,12 @@ each other**, so both are represented here rather than silently reconciled.
 
 | Area | Source ref | Commit | Contents |
 |---|---|---|---|
-| `driver/` | branch `minimax/m10-identity-4i0k` | `883ccf973f9a38d0ddb906fe3d76dd834fcbded4` (2026-12-05 09:21 CST) | 64 files under `src/` that differ between the fork point and this tip |
-| `kernel/` | same tip | `883ccf9` | 23 files under `kernel-open/` that differ between the fork point and this tip |
+| `driver/` | branch `minimax/m10-identity-4i0k` | `397494bfbbaec7e75dfd3c7afabba913eb247a68` (2026-12-05 11:03 CST) | 65 files under `src/` that differ between the fork point and this tip |
+| `kernel/` | same tip | `397494b` | 23 files under `kernel-open/` that differ between the fork point and this tip |
 | `kernel/phase2/` | branch `antigravity/m10-phase2-multidie` | `f4f9d4ebcd9611126fedc92e753c0ba01e50a8f8` (2026-12-05 09:18 CST) | the Phase 2 C-shim commit's 14 files, plus `phase2.patch` |
 | `driver/patches/` | branches `codex/m10-claude-phase1`, `codex/m10-cuda-timing` | `b4001df373cfd0452e05435b1060c0b372863908`, `aab608e1abb0d11c9b889d10bcd9944e2702eda4` | two unmerged lines, as patches |
-| `tools/` | same tip, plus capture tooling | `883ccf9` | curated tooling; see `tools/README.md` |
+| `tools/` | same tip, plus capture tooling | `397494b` | curated tooling; see `tools/README.md` |
+| `tests/` | same tip | `397494b` | 9 files under `tests/` that differ between the fork point and this tip |
 | `docs/`, `evidence/` | crew analyses and run records | — | see below |
 
 ### The exported driver tip, in lineage order
@@ -44,7 +45,9 @@ each other**, so both are represented here rather than silently reconciled.
 semaphore waits, framebuffer partition geometry) → `b82f67a` (owned-flush line tip,
 2026-12-04 16:03) → `542d123` (preserve a pre-existing GM107 GR-FIFO register-list change —
 **authorship unverified**) → `aff4fe1` (**per-channel identity instrumentation**) → `883ccf9`
-(identity capture harness: runner repoint, guest assertions, sampler banner).
+(identity capture harness: runner repoint, guest assertions, sampler banner) → `a1035c6`
+(**stock GM107 GR floorsweep block**) → `397494b` (floorsweep geometry notes, so a run can prove
+the block executed).
 
 ## 3. What is *not* merged into the exported tip
 
@@ -65,13 +68,20 @@ The Phase 2 kernel hardening is likewise a separate branch; see `kernel/README.m
 
 ## 4. Work that had not landed anywhere at publication
 
-- The **floorsweep block** (stock `0x503018 |= 1`, tile map `0x418980`,
-  `0x500910`/`0x500914`/`0x500918`, `0x41bfd4`) — approved, not committed.
 - The **Phase 3 offline peer-route and PEX8747 ACS/multicast scaffolding** and its
   `P3-AC1`..`P3-AC8` unit tests — approved, not committed. Its specification and validation
   matrix are in `docs/10-…` and `docs/11-…`.
-- The **authorized re-run of the paired identity capture** with the corrected instrumentation
-  — not run. `docs/03-…` states plainly that the capture that did run missed its purpose.
+- The **`0x418880` mirror fix** — the next isolated step after the floorsweep negative, not yet
+  built or run.
+
+Two items that were outstanding when this export was first assembled have since landed and are
+reflected here:
+
+- The **floorsweep block** is committed (`a1035c6`, `397494b`) and its line is **closed negative** —
+  see `docs/12-gm107-floorsweep-block.md`.
+- The **authorized re-run of the paired identity capture** ran on 2026-12-05; the corrected
+  instrumentation worked, and the driver still fails at the same place. See `docs/03-…` §10 and
+  `docs/02-…` §10.
 
 ## 5. Deliberate exclusions
 

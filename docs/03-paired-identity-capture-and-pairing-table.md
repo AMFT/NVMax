@@ -4,9 +4,10 @@
 identity — CHID, USERD, instance page, RAMFC and raw runlist words — for the channels whose graphics
 completion releases are missing. The capture **did not achieve its intended purpose**: two defects in
 the crew's own instrumentation left the standalone half without the identity records and without the
-client-mapping enumeration. The instrumentation was subsequently corrected offline, but **no re-run
-was performed**. The partial pairing table the capture did produce is recorded here in full, together
-with the defects and their root causes.
+client-mapping enumeration. The instrumentation was subsequently corrected offline, and a later
+authorized re-run on **2026-12-05 did exercise it — the instrumentation worked** (§10). The partial
+pairing table the 2026-12-04 capture did produce is recorded here in full, together with the defects
+and their root causes.
 
 ---
 
@@ -349,7 +350,11 @@ sampler digest `c572a27ad80c61400599bf05a7a45d297bf10eb0c969dc9635ccd93a0be0cf0e
 Machine state re-verified read-only after the gate: taint `12289`, M10 on `nvidia`, board image
 original `ff510f8c…`, AER `CmpltTO` 2, the standalone module not loaded **[O]**.
 
-### 8.5 No re-run — and why
+### 8.5 No re-run at the time of writing — and why
+
+> **Superseded by §10.** The re-run described below as blocked **did subsequently run**, on
+> 2026-12-05, and the corrected instrumentation worked. This subsection is kept as the record of
+> the state at the time the corrections were made.
 
 **No hardware run was performed or attempted after the instrumentation was corrected.** Whether the
 records appear, and with what values, is **unverified** **[T]**.
@@ -388,9 +393,63 @@ it did not deliver that. It did deliver a **partial** pairing table (channels pa
 ring VA**, standalone CHIDs offset by −8, identical USERD slot rules and instance-page semantics), a
 **confirmed** observation that the standalone's `GP_GET` never advances while `GP_PUT` climbs, a
 **new, unexplained** divergence in the standalone's own PRAMIN and BAR1 views of `GP_GET`, and a
-**repaired** instrumentation that has passed the offline gate but has never been exercised. The raw
+**repaired** instrumentation that has since been exercised successfully (§10). The raw
 runlist words remain the missing comparison, and the channel identity the graphics pushbuffers'
 releases were issued against remains unidentified.
+
+---
+
+## 10. The 2026-12-05 re-run — the instrumentation worked
+
+The authorized re-run was performed on 2026-12-05 under the original guardrails — single die
+`0000:44:00.0`, lease discipline, **no retries**, dashboard paused by the runner and restored by its
+trap **[T]**.
+
+| | stock half | standalone half |
+|---|---|---|
+| tag | `20261205-093139-590419` | `20261205-093426-592658` |
+| driver | stock `nvidia` | `nvidia_rs`, module `b84db9a6…` |
+| `guest_run_rc` | 0 | **1** |
+| `rmmod_ok` | true (`clean_unload` true) | **false** (`NV_RS_VFIO_RMMOD_FAIL`) |
+| CUDA readback | **64/64**, exact | **0/64**, every word `00000000` |
+| teardown note `4d430013` | n/a (not our module) | `fffffff0` (= −16, `EBUSY`) |
+| identity conditions | — | **all twelve present**, `identity_rc=0` |
+
+**The corrected instrumentation did what it was built to do.** All twelve identity conditions were
+present in the standalone half: the trial's guest command (`IDENTITY_TRIAL_STANDALONE`), the sampler
+preload path (`/repo/identity-trial/identity-sample.so`), the driver build marker
+(`bringup note 4d570000 1d0e0001`), and all eight record kinds — `4d570100` instance, `4d570200`
+runlist begin, `4d570300` runlist group, `4d570400` runlist channel, `4d570500` runlist submit,
+`4d570600` userd, `4d570700` raw runlist word, `4d570800` bind **[T]**. Defects A and B of §6 are
+therefore closed as fixed.
+
+The driver still fails, and the failure is now sharper. Every CUDA call returned success —
+`cuInit`, `cuCtxCreate`, `cuModuleLoad`, `cuLaunchKernel`, `cuCtxSynchronize`, `cuMemcpyDtoH` all
+`status=0` — and the kernel was genuinely submitted **[T]**:
+
+```
+STOCK phase=before_launch command_ok=1 command=0107 flush=00048800
+unit0 channel=00002000 put=0000000a get=00000009 fetch=0000000a
+```
+
+That register triple is identical at all six phases: **GR fetched the command and never retired it**
+(`put=0xa`, `get=0x9`, `fetch=0xa`), one command outstanding from before launch until after download.
+The semaphore never signals either — `SEM … ff70=00000001 fff0=00000000` at all six phases **[T]**.
+
+Two further observations from the same capture:
+
+- **`cuCtxSynchronize` returned 0 while the command was still unretired and the semaphore still
+  unsignalled.** The synchronisation path reports success without the work having completed **[T]**.
+- **The teardown refusal is correct behaviour, not a fault.** The engine had an unretired command, so
+  it was not idle; `deactivate()` returned `EBUSY`, `NV_RS_VFIO_RMMOD_FAIL` followed, and
+  `guest_run_rc` became 1 **[T]**.
+
+This run is therefore a usable capture of a failing driver, and it moves the 0/64 symptom's **stage**
+from "no kernel launched" to "kernel launched, never retired". See
+`docs/02-semaphore-stall-anatomy.md` §9 and `docs/12-gm107-floorsweep-block.md`.
+
+**Artifacts are not in this repository.** The run records for both tags live in the build tree on the
+test host; `evidence/README.md` lists the tags and their outcomes.
 
 ---
 

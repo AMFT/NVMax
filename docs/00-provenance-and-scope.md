@@ -159,6 +159,34 @@ reflected here:
 - Nothing in this repository was produced by touching hardware during publication; the export
   is a read-only extraction of committed state plus curated run summaries.
 
+### Redaction on export
+
+Personal names are redacted when a file is written to this repository. The substitution is
+mechanical and is applied to **every** exported file, not only the ones that needed it. Three
+rules exist: a home-directory path under `/Users/` has its account-name component replaced with
+`<user>`; a home-directory path under `/home/` has its account-name component replaced with
+`<user>`; and one first name in a source comment is replaced with "the operator".
+
+The rules are stated without quoting the names they remove, because quoting them here would
+publish exactly what the redaction exists to withhold.
+
+Four files are affected as of this revision:
+
+| File | What was redacted |
+|---|---|
+| `tools/rmapi_binary_emulator.py` | a `/home/` path carrying another person's account name |
+| `tools/check_maxwell_mc_native_prelude.py` | a `/Users/` path |
+| `tools/check_gm107_fb_info.py` | two `/Users/` paths |
+| `tools/check_m10_arch_info.py` | a first name in a comment |
+
+**This is the one place where a published file is not byte-identical to its committed source.**
+Everything else in this repository is verbatim. The divergence is deliberate, it is limited to
+the substitutions above, and it is reproducible: the export tooling can verify that each
+published file equals its source blob *with the redaction applied*, and that no redacted name
+survives anywhere in the tree. Path shape, file modes and every other byte are unchanged — the
+redacted defaults were machine-specific paths that only resolved on the machine they were
+written on, so no working behaviour is lost.
+
 ## 7. Evidence classes
 
 The findings documents carry the crew's evidence markers. In short:
@@ -265,6 +293,11 @@ script that:
 What the script cannot do is write prose. After every extraction the pin table, the lineage list,
 the READMEs and any measured figures in `docs/` are updated by hand, the tree is swept for
 credentials and private addresses, and the diff is reviewed before it is committed.
+
+The script also enforces the redaction in §6: it writes every file through the substitution
+filter, refuses to finish if a personal name survives anywhere in the tree, and its `verify` mode
+checks each published file against its source blob *with the redaction applied* — so the one
+deliberate divergence from verbatim is itself mechanically checkable.
 
 The script itself is **deliberately not published here**: it operates against the private working
 repository and its remotes, which are not part of this snapshot.

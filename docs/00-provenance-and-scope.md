@@ -25,17 +25,18 @@ Upstream attribution and licence files are preserved verbatim at the repository 
 ## 2. What was exported, and from where
 
 The exported state is the **latest committed state** of the crew's work at the time of
-publication (2026-12-05). Two branches carry the newest work and they are **not merged into
-each other**, so both are represented here rather than silently reconciled.
+publication — `30799aa`, 2026-12-05 11:21 CST. Commits pushed to the crew's branches after that are
+not included. Two branches carry the newest work and they are **not merged into each other**, so
+both are represented here rather than silently reconciled.
 
 | Area | Source ref | Commit | Contents |
 |---|---|---|---|
-| `driver/` | branch `minimax/m10-identity-4i0k` | `397494bfbbaec7e75dfd3c7afabba913eb247a68` (2026-12-05 11:03 CST) | 65 files under `src/` that differ between the fork point and this tip |
-| `kernel/` | same tip | `397494b` | 23 files under `kernel-open/` that differ between the fork point and this tip |
+| `driver/` | branch `minimax/m10-identity-4i0k` | `30799aa16d8942aee866e104c28ec17042888f32` (2026-12-05 11:21 CST) | 65 files under `src/` that differ between the fork point and this tip |
+| `kernel/` | same branch, extracted at `883ccf9` | `883ccf9` — unchanged through `30799aa` | 23 files under `kernel-open/` that differ between the fork point and this tip |
 | `kernel/phase2/` | branch `antigravity/m10-phase2-multidie` | `f4f9d4ebcd9611126fedc92e753c0ba01e50a8f8` (2026-12-05 09:18 CST) | the Phase 2 C-shim commit's 14 files, plus `phase2.patch` |
-| `driver/patches/` | branches `codex/m10-claude-phase1`, `codex/m10-cuda-timing` | `b4001df373cfd0452e05435b1060c0b372863908`, `aab608e1abb0d11c9b889d10bcd9944e2702eda4` | two unmerged lines, as patches |
-| `tools/` | same tip, plus capture tooling | `397494b` | curated tooling; see `tools/README.md` |
-| `tests/` | same tip | `397494b` | 9 files under `tests/` that differ between the fork point and this tip |
+| `driver/patches/` | branches `codex/m10-claude-phase1`, `codex/m10-cuda-timing`, `codex/preserved-bus-info-v2-20261204` | `b4001df373cfd0452e05435b1060c0b372863908`, `aab608e1abb0d11c9b889d10bcd9944e2702eda4`, `ea62c7ee70ac1ffd8287d586c2f6272dc66362b7` | three unmerged lines, as patches |
+| `tools/` | same branch, extracted at `883ccf9`, plus capture tooling | `883ccf9` — unchanged through `30799aa` | curated tooling; see `tools/README.md` |
+| `tests/` | same branch, extracted at `883ccf9` | `883ccf9` — unchanged through `30799aa` | 9 files under `tests/` that differ between the fork point and this tip |
 | `docs/`, `evidence/` | crew analyses and run records | — | see below |
 
 ### The exported driver tip, in lineage order
@@ -47,11 +48,12 @@ semaphore waits, framebuffer partition geometry) → `b82f67a` (owned-flush line
 **authorship unverified**) → `aff4fe1` (**per-channel identity instrumentation**) → `883ccf9`
 (identity capture harness: runner repoint, guest assertions, sampler banner) → `a1035c6`
 (**stock GM107 GR floorsweep block**) → `397494b` (floorsweep geometry notes, so a run can prove
-the block executed).
+the block executed) → `30799aa` (**computed `0x418880` GPC MMU mirror** — closed negative, see
+`docs/13-gm107-gpc-mmu-mirror.md`).
 
 ## 3. What is *not* merged into the exported tip
 
-Two lines of committed work are not ancestors of the exported tip. They are shipped as
+Three lines of committed work are not ancestors of the exported tip. They are shipped as
 patches in `driver/patches/` so nothing is lost, and applying them is a deliberate act:
 
 1. **`0001-maxwell-service-guard-access-trace-and-queue-discriminator.patch`**
@@ -63,6 +65,20 @@ patches in `driver/patches/` so nothing is lost, and applying them is a delibera
 2. **`0002-cuda-timing-and-whole-guest-deadline-reporting.patch`** (`b4001df` → `aab608e`,
    two commits) — monotonic-clock CUDA API markers and separate reporting of the configured
    whole-guest deadline versus observed API timestamps.
+3. **`0003-preserved-bus-info-v2.patch`** (`8678fd1` → `ea62c7e`, one commit) — a preserved
+   pre-existing `BUS_GET_INFO_V2` change across `rmapi_engine.rs`, `rmapi/channel.rs`,
+   `rmapi/gpu.rs` and `rmapi/gpu_tests.rs` (729 insertions), whose original authorship could not be
+   established.
+
+**These patches are diffs between commits on their own lines, not add-ons to the exported tip.**
+Verified against the exported tip: `0001` does not apply (`rmapi_engine.rs:194`,
+`fifo/gm107.rs:5`); `0002` applies cleanly; `0003` applies only for its three
+`src/nvidia/src/rmapi/` files, because `rmapi_engine.rs:173` conflicts with the identity
+instrumentation that rewrote that file. `driver/README.md` records each patch's own base.
+
+Two further unmerged commits carry no driver or kernel code and are not exported: `7c5a45c`
+(an evidence directory for the 2026-12-03 native-CUDA retry) and `b243d6c` (one report file for the
+2026-12-02 single-M10 attempt).
 
 The Phase 2 kernel hardening is likewise a separate branch; see `kernel/README.md`.
 
@@ -71,10 +87,8 @@ The Phase 2 kernel hardening is likewise a separate branch; see `kernel/README.m
 - The **Phase 3 offline peer-route and PEX8747 ACS/multicast scaffolding** and its
   `P3-AC1`..`P3-AC8` unit tests — approved, not committed. Its specification and validation
   matrix are in `docs/10-…` and `docs/11-…`.
-- The **`0x418880` mirror fix** — the next isolated step after the floorsweep negative, not yet
-  built or run.
 
-Two items that were outstanding when this export was first assembled have since landed and are
+Three items that were outstanding when this export was first assembled have since landed and are
 reflected here:
 
 - The **floorsweep block** is committed (`a1035c6`, `397494b`) and its line is **closed negative** —
@@ -82,6 +96,10 @@ reflected here:
 - The **authorized re-run of the paired identity capture** ran on 2026-12-05; the corrected
   instrumentation worked, and the driver still fails at the same place. See `docs/03-…` §10 and
   `docs/02-…` §10.
+- The **`0x418880` mirror fix** is committed (`30799aa`) and is in the exported tip. It was built,
+  gated and run on the die: `gr418880` reads `1`, six floorsweep registers match stock for the first
+  time, and the stall did not move — a second **closed negative**. See
+  `docs/13-gm107-gpc-mmu-mirror.md`.
 
 ## 5. Deliberate exclusions
 
@@ -141,11 +159,26 @@ git checkout f002da37b2975830c6b7dabfac14ca219a631558   # the fork point
 cp -R /path/to/NVMax/driver/src/. src/          # Rust driver delta
 cp -R /path/to/NVMax/kernel/. kernel-open/      # C shim delta (main line)
 
-# optional, in order — these are not merged into the exported tip
+# Phase 2 hardening is a separate branch; expect conflicts, see kernel/README.md
+git apply /path/to/NVMax/kernel/phase2/phase2.patch
+```
+
+The patches in `driver/patches/` are **not** add-ons to the state above. Each is a diff between two
+commits on its own line, and `0001` — the one carrying the Maxwell interrupt-service guard — does
+not apply to it:
+
+```sh
+# 0001 + 0002 belong to a tree at af9af16, applied in that order:
+git checkout af9af16
 git apply /path/to/NVMax/driver/patches/0001-maxwell-service-guard-access-trace-and-queue-discriminator.patch
 git apply /path/to/NVMax/driver/patches/0002-cuda-timing-and-whole-guest-deadline-reporting.patch
-git apply /path/to/NVMax/kernel/phase2/phase2.patch   # Phase 2 hardening; expect conflicts, see kernel/README.md
+
+# 0003 belongs to a tree at 8678fd1; against the exported tip only its three
+# src/nvidia/src/rmapi/ files apply:
+git apply --include='src/nvidia/src/rmapi/*' /path/to/NVMax/driver/patches/0003-preserved-bus-info-v2.patch
 ```
+
+`driver/README.md` records the verified result for each patch against the exported tip.
 
 `tools/` mirrors the upstream `tools/` layout and can be copied over it directly;
 `tools/capture/` and `tools/identity-trial/` are additions.

@@ -186,12 +186,18 @@ against the on-disk sources that produced the gated module and matched exactly *
 Run artifacts for both trials were deliberately **not** committed; they live in the build tree on the
 test host. `evidence/README.md` lists the tags and outcomes.
 
-## 9. Next step
+## 9. Next step — taken, and closed negative
 
-The next isolated step is the `0x418880` mirror fix, with its own offline gate. The recommended
-option is to revert to the computed mirror `0xf300187f & read(0x100c80)`, which yields 1 on this die
-because `0x100c80 = 0x208001`; the alternative — moving `0x100c80` bit 0 and the page-table big-page
-size to 128 KiB together — changes the page-table format and carries a far larger blast radius.
+The next isolated step was the `0x418880` mirror fix, with its own offline gate: revert to the
+computed mirror `0xf300187f & read(0x100c80)`, which yields 1 on this die because
+`0x100c80 = 0x208001`. The alternative — moving `0x100c80` bit 0 and the page-table big-page size to
+128 KiB together — changes the page-table format and carries a far larger blast radius, and was not
+taken.
+
+**It has since been implemented and executed** (`30799aa`, tag `20261205-111704-714114`): `gr418880`
+reads `1` on the die, six floorsweep registers agree with stock for the first time, and every stall
+observable is unchanged — a second closed negative. See *13-gm107-gpc-mmu-mirror.md*. What remains
+open is in *02-semaphore-stall-anatomy.md* §8.
 
 ---
 

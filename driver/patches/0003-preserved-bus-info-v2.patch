@@ -1,0 +1,860 @@
+diff --git a/src/nvidia/kernel/rmapi_engine.rs b/src/nvidia/kernel/rmapi_engine.rs
+index ef6372c..09db192 100644
+--- a/src/nvidia/kernel/rmapi_engine.rs
++++ b/src/nvidia/kernel/rmapi_engine.rs
+@@ -31,6 +31,7 @@ use nv_rs_core::rmapi::channel::{
+     ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, PromoteEntry, RamfcPolicy,
+     CONTEXT_BUFFERS, RUNQUEUES,
+ };
++use nv_rs_core::rmapi::gpu::Gm107BusInfoDiagnostic;
+ use nv_rs_core::rmapi::status;
+ use nv_rs_core::uvm::replayable_faults::{
+     CoalescedFault, FaultPageMapper, ReplayType, ReplayableFaultRing, ServiceSummary,
+@@ -173,6 +174,14 @@ const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
+ const NOTE_GOLDEN_STAT: u32 = 0x474f_0004;
+ const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
+ const NOTE_IRQ_STORM: u32 = 0x4952_0002;
++const NOTE_M10_BUS_03_REPLY: u32 = 0x4d42_0300;
++const NOTE_M10_BUS_03_CACHED: u32 = 0x4d42_0301;
++const NOTE_M10_BUS_03_LIVE: u32 = 0x4d42_0302;
++const NOTE_M10_BUS_03_STATE: u32 = 0x4d42_0303;
++const NOTE_M10_BUS_2D_REPLY: u32 = 0x4d42_2d00;
++const NOTE_M10_BUS_2D_CACHED: u32 = 0x4d42_2d01;
++const NOTE_M10_BUS_2D_LIVE: u32 = 0x4d42_2d02;
++const NOTE_M10_BUS_2D_STATE: u32 = 0x4d42_2d03;
+ 
+ const MMU_INVALIDATE_PDB_REG: u64 = 0x10_0cb8;
+ const MMU_INVALIDATE_REG: u64 = 0x10_0cbc;
+@@ -3175,6 +3184,51 @@ impl Engine for LiveEngine {
+         Some(pending)
+     }
+ 
++    // `activate_legacy` publishes both `pci` and `active`. A missing activation
++    // or failed PCI read returns `None`, which becomes `Unavailable` with no
++    // live note; the control reply is unaffected in every case.
++    fn gm107_link_read(&mut self, gpu: u32, offset: u32) -> Option<u32> {
++        if !self.active || self.gpu_id != gpu || self.pci.is_null() {
++            return None;
++        }
++        let mut value = 0;
++        let rc = unsafe { nv_rs_pci_read32(self.pci, u64::from(offset), &mut value) };
++        if rc == 0 {
++            Some(value)
++        } else {
++            None
++        }
++    }
++
++    fn gm107_bus_info_diagnostic(&mut self, gpu: u32, diagnostic: Gm107BusInfoDiagnostic) {
++        if !self.active || self.gpu_id != gpu || self.pci.is_null() {
++            return;
++        }
++        let (reply_code, cached_code, live_code, state_code) = match diagnostic.index {
++            3 => (
++                NOTE_M10_BUS_03_REPLY,
++                NOTE_M10_BUS_03_CACHED,
++                NOTE_M10_BUS_03_LIVE,
++                NOTE_M10_BUS_03_STATE,
++            ),
++            0x2d => (
++                NOTE_M10_BUS_2D_REPLY,
++                NOTE_M10_BUS_2D_CACHED,
++                NOTE_M10_BUS_2D_LIVE,
++                NOTE_M10_BUS_2D_STATE,
++            ),
++            _ => return,
++        };
++        unsafe {
++            nv_rs_bringup_note(self.pci, reply_code, diagnostic.reply);
++            nv_rs_bringup_note(self.pci, cached_code, diagnostic.cached);
++            if let Some(live) = diagnostic.live {
++                nv_rs_bringup_note(self.pci, live_code, live);
++            }
++            nv_rs_bringup_note(self.pci, state_code, diagnostic.outcome as u32);
++        }
++    }
++
+     fn present(&self, gpu: u32) -> bool {
+         self.active && self.gpu_id == gpu
+     }
+@@ -4990,6 +5044,19 @@ impl Engine for LiveEnginePool {
+         self.by_gpu_mut(gpu)?.gm107_interrupt_status(gpu)
+     }
+ 
++    // `by_gpu_mut` forwards only through a slot matching both `active` and
++    // `gpu_id`; no matching live engine therefore yields `None` without
++    // affecting the reply.
++    fn gm107_link_read(&mut self, gpu: u32, offset: u32) -> Option<u32> {
++        self.by_gpu_mut(gpu)?.gm107_link_read(gpu, offset)
++    }
++
++    fn gm107_bus_info_diagnostic(&mut self, gpu: u32, diagnostic: Gm107BusInfoDiagnostic) {
++        if let Some(engine) = self.by_gpu_mut(gpu) {
++            engine.gm107_bus_info_diagnostic(gpu, diagnostic);
++        }
++    }
++
+     fn present(&self, gpu: u32) -> bool {
+         self.by_gpu(gpu).is_some()
+     }
+diff --git a/src/nvidia/src/rmapi/channel.rs b/src/nvidia/src/rmapi/channel.rs
+index 2a87042..5eaa6a9 100644
+--- a/src/nvidia/src/rmapi/channel.rs
++++ b/src/nvidia/src/rmapi/channel.rs
+@@ -236,6 +236,22 @@ pub trait Engine {
+         None
+     }
+ 
++    /// Read one GM107 PCIe link register for the query-time BUS_GET_INFO_V2
++    /// observation. This is diagnostic-only: a failure must not affect the
++    /// control's status or reply.
++    fn gm107_link_read(&mut self, _gpu: u32, _offset: u32) -> Option<u32> {
++        None
++    }
++
++    /// Publish one query-time GM107 BUS_GET_INFO_V2 comparison. The default
++    /// keeps offline and channel-only engines free of a diagnostic sink.
++    fn gm107_bus_info_diagnostic(
++        &mut self,
++        _gpu: u32,
++        _diagnostic: super::gpu::Gm107BusInfoDiagnostic,
++    ) {
++    }
++
+     /// Whether the FIFO side of `gpu` exists at all. `false` makes every channel-class
+     /// constructor answer NOT_SUPPORTED after its parameter checks, before any state is
+     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID
+diff --git a/src/nvidia/src/rmapi/gpu.rs b/src/nvidia/src/rmapi/gpu.rs
+index 8bad2a8..9ac0fe0 100644
+--- a/src/nvidia/src/rmapi/gpu.rs
++++ b/src/nvidia/src/rmapi/gpu.rs
+@@ -3153,11 +3153,70 @@ pub fn bus_info_v2(gpu_id: u32, params: &mut [u8]) -> NvStatus {
+     status::OK
+ }
+ 
+-/// Stock 580.178.04's measured capability profile for the admitted x86
+-/// GM107 passthrough guest. Coherent DMA advertises CTXDMA (bit 0) and
+-/// GPUGART (bit 2). These bits describe the stock RM capability response;
+-/// advertising them does not demonstrate a completed DMA operation.
+-pub(super) fn gm107_bus_info_v2(
++/// Which cached/live sample a BUS_GET_INFO_V2 reply field matches.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[repr(u32)]
++pub enum Gm107BusInfoMatch {
++    /// The live register read failed; no live comparison was made.
++    Unavailable = 0,
++    MatchesLiveOnly = 1,
++    MatchesCachedOnly = 2,
++    /// The relevant live and cached values are identical, so a match cannot
++    /// distinguish which sample describes the reply.
++    LiveEqualsCached = 3,
++    MatchesNeither = 4,
++}
++
++/// One field's query-time observation. `reply` is the encoded reply field;
++/// cached/live are the raw BAR0 words. Index 0x2d comparisons decode only the
++/// speed nibble from these words.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Gm107BusInfoDiagnostic {
++    pub index: u32,
++    pub reply: u32,
++    pub cached: u32,
++    pub live: Option<u32>,
++    pub outcome: Gm107BusInfoMatch,
++}
++
++pub(super) trait Gm107BusInfoObserver {
++    fn read32(&mut self, gpu_id: u32, offset: u32) -> Option<u32>;
++    fn diagnostic(&mut self, gpu_id: u32, diagnostic: Gm107BusInfoDiagnostic);
++}
++
++impl Gm107BusInfoObserver for dyn Engine + '_ {
++    fn read32(&mut self, gpu_id: u32, offset: u32) -> Option<u32> {
++        self.gm107_link_read(gpu_id, offset)
++    }
++
++    fn diagnostic(&mut self, gpu_id: u32, diagnostic: Gm107BusInfoDiagnostic) {
++        self.gm107_bus_info_diagnostic(gpu_id, diagnostic);
++    }
++}
++
++pub(super) fn gm107_bus_info_match(
++    reply: u32,
++    cached: u32,
++    live: Option<u32>,
++) -> Gm107BusInfoMatch {
++    let Some(live) = live else {
++        return Gm107BusInfoMatch::Unavailable;
++    };
++    if live == cached {
++        Gm107BusInfoMatch::LiveEqualsCached
++    } else if reply == live {
++        Gm107BusInfoMatch::MatchesLiveOnly
++    } else if reply == cached {
++        Gm107BusInfoMatch::MatchesCachedOnly
++    } else {
++        Gm107BusInfoMatch::MatchesNeither
++    }
++}
++
++/// The pre-observation reply algorithm. Keep this isolated so the observation
++/// cannot change the status, layout, or values derived from the activation
++/// snapshot.
++pub(super) fn gm107_bus_info_v2_reply(
+     gpu_id: u32,
+     link: Option<[u32; 3]>,
+     params: &mut [u8],
+@@ -3197,6 +3256,86 @@ pub(super) fn gm107_bus_info_v2(
+     status::OK
+ }
+ 
++/// Stock 580.178.04's measured capability profile for the admitted x86
++/// GM107 passthrough guest. Coherent DMA advertises CTXDMA (bit 0) and
++/// GPUGART (bit 2). These bits describe the stock RM capability response;
++/// advertising them does not demonstrate a completed DMA operation.
++///
++/// A successful reply requesting index 0x03 or 0x2d also samples both live
++/// endpoint link words exactly once. The diagnostic is read-only and cannot
++/// change the reply or its status.
++///
++/// CMD_BUS_INFO_V2 (0x20801823) is not cache-eligible: its method flags are
++/// 0x10118 in `src/nvidia/src/rmapi/control_table.rs`, while `cacheable()` in
++/// `src/nvidia/src/rmapi/cache.rs` requires 0x400 or 0x20000. Every qualifying
++/// request therefore reaches this handler and performs exactly one read pair.
++pub(super) fn gm107_bus_info_v2<O: Gm107BusInfoObserver + ?Sized>(
++    gpu_id: u32,
++    link: Option<[u32; 3]>,
++    observer: &mut O,
++    params: &mut [u8],
++) -> NvStatus {
++    let result = gm107_bus_info_v2_reply(gpu_id, link, params);
++    if result != status::OK {
++        return result;
++    }
++
++    let count = get(params, 0) as usize;
++    let (entries, _) = params[4..4 + 8 * count].as_chunks::<8>();
++    let wants_capability = entries.iter().any(|entry| get(entry, 0) == 3);
++    let wants_speed = entries.iter().any(|entry| get(entry, 0) == 0x2d);
++    if !wants_capability && !wants_speed {
++        return result;
++    }
++
++    // Do not short-circuit: each requested observation keeps one independent
++    // result, including an unavailable live slot on read failure.
++    let live_capability = observer.read32(gpu_id, 0x88084);
++    let live_status = observer.read32(gpu_id, 0x88088);
++    let Some([cached_capability, cached_status, _]) = link else {
++        return result;
++    };
++
++    if wants_capability {
++        let reply = entries
++            .iter()
++            .find(|entry| get(*entry, 0) == 3)
++            .map(|entry| get(entry, 4))
++            .unwrap_or(0);
++        observer.diagnostic(
++            gpu_id,
++            Gm107BusInfoDiagnostic {
++                index: 3,
++                reply,
++                cached: cached_capability,
++                live: live_capability,
++                outcome: gm107_bus_info_match(reply, cached_capability, live_capability),
++            },
++        );
++    }
++    if wants_speed {
++        let reply = entries
++            .iter()
++            .find(|entry| get(*entry, 0) == 0x2d)
++            .map(|entry| get(entry, 4))
++            .unwrap_or(0);
++        let reply_speed = ((reply >> 16) & 15) + 1;
++        let cached_speed = (cached_status >> 16) & 15;
++        let live_speed = live_status.map(|status| (status >> 16) & 15);
++        observer.diagnostic(
++            gpu_id,
++            Gm107BusInfoDiagnostic {
++                index: 0x2d,
++                reply,
++                cached: cached_status,
++                live: live_status,
++                outcome: gm107_bus_info_match(reply_speed, cached_speed, live_speed),
++            },
++        );
++    }
++    result
++}
++
+ /// 0x20801802 `NV2080_CTRL_CMD_BUS_GET_INFO` (v1 converter, 16-byte top params +
+ /// `count * 8` nested list of `(index, data)` pairs).
+ #[inline(never)]
+@@ -5875,7 +6014,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
+                         );
+                     }
+                     CMD_BUS_INFO_V2 => {
+-                        return gm107_bus_info_v2(entry.gpu_id, gpu.m10_link, params)
++                        return gm107_bus_info_v2(
++                            entry.gpu_id,
++                            gpu.m10_link,
++                            &mut *self.engine,
++                            params,
++                        )
+                     }
+                     // _nv057435rm accepts PCI Express and copies the PCI probe
+                     // identity. The guest's PCI revision may differ from BOOT0.
+diff --git a/src/nvidia/src/rmapi/gpu_tests.rs b/src/nvidia/src/rmapi/gpu_tests.rs
+index 1617192..7cae041 100644
+--- a/src/nvidia/src/rmapi/gpu_tests.rs
++++ b/src/nvidia/src/rmapi/gpu_tests.rs
+@@ -9,9 +9,14 @@
+ //!
+ //! The original's own internal client holds handle 0xc1d00000 in the record; here that
+ //! handle is consumed and released before each case, so the generator is at the same index.
++use super::channel::{
++    ContextBuffer, Engine, GrObject, Instance, KernelIds, Phase, RamfcPolicy, CONTEXT_BUFFERS,
++    RUNQUEUES,
++};
+ use super::client::UserWrites;
+ use super::escape::{self, Route, Target};
+ use super::gpu::*;
++use super::memory::NoOs;
+ use super::node::{register_fd, Call, ControlNode, FileRole, Step};
+ use super::providers::class_db::{self, DisplayFuse};
+ use super::providers::kernel_ce::{self, CeMapping};
+@@ -70,6 +75,34 @@ fn escape_call(
+     (result, top)
+ }
+ 
++/// One escape through the node with an explicit hardware-side engine.
++fn escape_call_with_engine(
++    node: &mut Node,
++    engine: &mut dyn Engine,
++    call: &Call,
++    request: &[u8],
++    params: &mut Vec<u8>,
++) -> (i32, Vec<u8>) {
++    let mut top = request.to_vec();
++    let mut writes = UserWrites::default();
++    let result = match node.prepare(call, &mut top) {
++        Step::Finish(result) => result,
++        Step::Copy { len, .. } => {
++            params.resize(params.len().max(len), 0);
++            node.execute_full(
++                &mut NoOs,
++                engine,
++                call,
++                &mut top,
++                &mut params[..len],
++                &mut [],
++                &mut writes,
++            )
++        }
++    };
++    (result, top)
++}
++
+ fn v100(minor: u32) -> Gpu {
+     Gpu {
+         card: CardInfo {
+@@ -2987,6 +3020,36 @@ fn m10_control_fixture_with_info(
+     (node, ctrl)
+ }
+ 
++fn m10_bus_info_dispatch_fixture() -> (Box<Node>, Call, [u8; 0x20]) {
++    let mut node = Box::new(Node::new());
++    let mut card = v100(0);
++    let mut facts = GpuFacts::new(0x1173_d0a2, 0x13bd_10de, 0x1160_10de, 0xa2);
++    facts.m10_fb_total_kib = Some(8388608);
++    card.facts = Some(facts);
++    node.gpus.add(card).unwrap();
++    node.gpu_open(0).unwrap();
++    let who = caller(0, false, 1);
++    let h_client = root(&mut node, &who);
++    let block = device_block(h_client);
++    let (res, h_dev) = alloc(&mut node, &who, h_client, CLASS_DEVICE, &block);
++    assert_eq!(res, 0);
++    let (res, h_sub) = alloc(&mut node, &who, h_dev, CLASS_SUBDEVICE, &[0; 4]);
++    assert_eq!(res, 0);
++
++    let mut request = [0u8; 0x20];
++    request[0..4].copy_from_slice(&h_client.to_le_bytes());
++    request[4..8].copy_from_slice(&h_sub.to_le_bytes());
++    request[8..12].copy_from_slice(&CMD_BUS_INFO_V2.to_le_bytes());
++    request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
++    request[24..28].copy_from_slice(&420u32.to_le_bytes());
++    let call = Call {
++        caller: who,
++        escape: escape::RM_CONTROL,
++        control_node: true,
++    };
++    (node, call, request)
++}
++
+ #[test]
+ fn m10_compute_mode_query_reads_the_current_subdevice_policy() {
+     for class in [CLASS_SUBDEVICE, CLASS_DEVICE] {
+@@ -3151,7 +3214,7 @@ fn m10_guest_bus_topology_uses_the_sampled_port_and_endpoint() {
+     let input = params;
+     let sample = [0x0845_4103, 0x1083_0100, 0x0030_0604];
+     assert_eq!(
+-        gm107_bus_info_v2(0x100, Some(sample), &mut params),
++        gm107_bus_info_v2_reply(0x100, Some(sample), &mut params),
+         status::OK
+     );
+     for (i, value) in [1, 0, 0, 0x0022_2000, sample[0], sample[2]]
+@@ -3164,7 +3227,7 @@ fn m10_guest_bus_topology_uses_the_sampled_port_and_endpoint() {
+     for (current, flags) in [(1, 0x0020_2000), (2, 0x0021_2000)] {
+         let slow = [sample[0], (current << 16) | 0x1080_0100, sample[2]];
+         assert_eq!(
+-            gm107_bus_info_v2(0x100, Some(slow), &mut params),
++            gm107_bus_info_v2_reply(0x100, Some(slow), &mut params),
+             status::OK
+         );
+         assert_eq!(word(&params, 32), flags);
+@@ -3172,12 +3235,442 @@ fn m10_guest_bus_topology_uses_the_sampled_port_and_endpoint() {
+     params = input;
+     let invalid = [sample[0], 0, sample[2]];
+     assert_eq!(
+-        gm107_bus_info_v2(0x100, Some(invalid), &mut params),
++        gm107_bus_info_v2_reply(0x100, Some(invalid), &mut params),
+         status::NOT_SUPPORTED
+     );
+     assert_eq!(params, input);
+ }
+ 
++struct FakeM10BusInfoObserver {
++    capability: Option<u32>,
++    status: Option<u32>,
++    reads: Vec<(u32, u32)>,
++    diagnostics: Vec<(u32, Gm107BusInfoDiagnostic)>,
++}
++
++impl FakeM10BusInfoObserver {
++    fn new(capability: Option<u32>, status: Option<u32>) -> Self {
++        Self {
++            capability,
++            status,
++            reads: Vec::new(),
++            diagnostics: Vec::new(),
++        }
++    }
++}
++
++impl Gm107BusInfoObserver for FakeM10BusInfoObserver {
++    fn read32(&mut self, gpu_id: u32, offset: u32) -> Option<u32> {
++        self.reads.push((gpu_id, offset));
++        match offset {
++            0x88084 => self.capability,
++            0x88088 => self.status,
++            _ => None,
++        }
++    }
++
++    fn diagnostic(&mut self, gpu_id: u32, diagnostic: Gm107BusInfoDiagnostic) {
++        self.diagnostics.push((gpu_id, diagnostic));
++    }
++}
++
++struct FakeM10BusInfoEngine {
++    capability: Option<u32>,
++    status: Option<u32>,
++    reads: Vec<(u32, u32)>,
++    diagnostics: Vec<(u32, Gm107BusInfoDiagnostic)>,
++}
++
++impl FakeM10BusInfoEngine {
++    fn new(capability: Option<u32>, status: Option<u32>) -> Self {
++        Self {
++            capability,
++            status,
++            reads: Vec::new(),
++            diagnostics: Vec::new(),
++        }
++    }
++}
++
++impl Engine for FakeM10BusInfoEngine {
++    fn gm107_link_read(&mut self, gpu: u32, offset: u32) -> Option<u32> {
++        self.reads.push((gpu, offset));
++        match offset {
++            0x88084 => self.capability,
++            0x88088 => self.status,
++            _ => None,
++        }
++    }
++
++    fn gm107_bus_info_diagnostic(&mut self, gpu: u32, diagnostic: Gm107BusInfoDiagnostic) {
++        self.diagnostics.push((gpu, diagnostic));
++    }
++
++    fn present(&self, _: u32) -> bool {
++        true
++    }
++
++    fn kernel_ids(&mut self, _: u32) -> KernelIds {
++        KernelIds {
++            channel_blocks: 0,
++            groups: 0,
++            channels: 0,
++        }
++    }
++
++    fn engine_runlist(&mut self, _: u32, _: u32) -> Option<u32> {
++        None
++    }
++
++    fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
++        RamfcPolicy {
++            flag_3f9: false,
++            engine_mode_84c: None,
++            subdevice: 0,
++        }
++    }
++
++    fn timestamp(&mut self, _: u32) -> [u32; 2] {
++        [0, 0]
++    }
++
++    fn dummy_page(&mut self, _: u32) -> Option<u64> {
++        None
++    }
++
++    fn method_buffers_alloc(&mut self, _: u32, _: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
++        Err(status::NOT_SUPPORTED)
++    }
++
++    fn method_buffers_free(&mut self, _: u32, _: u32) {}
++
++    fn instance_alloc(&mut self, _: u32, _: u32) -> Result<Instance, NvStatus> {
++        Err(status::NOT_SUPPORTED)
++    }
++
++    fn instance_free(&mut self, _: u32, _: u32, _: Instance) {}
++
++    fn instance_begin(&mut self, _: u32, _: Instance, _: Phase) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn instance_end(&mut self, _: u32, _: Instance, _: Phase) {}
++
++    fn instance_zero(&mut self, _: u32, _: Instance, _: u32, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn instance_write(&mut self, _: u32, _: Instance, _: &[(u32, u32)]) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn instance_write64(&mut self, _: u32, _: Instance, _: u32, _: u64) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn instance_flush(&mut self, _: u32, _: Instance) {}
++
++    fn instance_modify(&mut self, _: u32, _: Instance, _: u32, _: u32, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn userd_clear(&mut self, _: u32, _: u64, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn disable(&mut self, _: u32, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn channel_idle(&mut self, _: u32, _: u32) {}
++
++    fn unbind(&mut self, _: u32, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn channel_status(&mut self, _: u32, _: u32) -> u32 {
++        0
++    }
++
++    fn bus_flush(&mut self, _: u32) {}
++
++    fn runlist_flush(&mut self, _: u32) {}
++
++    fn runlist_begin(&mut self, _: u32, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn runlist_group(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn runlist_channel(&mut self, _: u32, _: [u32; 4]) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn runlist_submit(&mut self, _: u32, _: u32) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn timeslice_fields(&mut self, _: u32, _: u64) -> Result<(u8, u8), NvStatus> {
++        Err(status::NOT_SUPPORTED)
++    }
++
++    fn set_timeslice(&mut self, _: u32, _: Option<u32>, _: u32, _: u64) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn preempt_group(&mut self, _: u32, _: u32, _: bool, _: Option<u32>) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
++        status::NOT_SUPPORTED
++    }
++
++    fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
++
++    fn gr_context_buffers(
++        &mut self,
++        _: u32,
++        _: u32,
++        _: &mut [ContextBuffer; CONTEXT_BUFFERS],
++    ) -> Result<usize, NvStatus> {
++        Err(status::NOT_SUPPORTED)
++    }
++}
++
++fn m10_observed_bus_request(indices: &[u32]) -> [u8; 420] {
++    let mut params = [0xa5; 420];
++    params[..4].copy_from_slice(&(indices.len() as u32).to_le_bytes());
++    for (entry, index) in indices.iter().enumerate() {
++        params[4 + 8 * entry..8 + 8 * entry].copy_from_slice(&index.to_le_bytes());
++    }
++    params
++}
++
++#[test]
++fn m10_bus_info_dispatch_observation_reads_once_per_request_and_is_fresh() {
++    let (mut node, call, request) = m10_bus_info_dispatch_fixture();
++    let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
++    let cached = [0x0845_3103, 0x1081_0100, 0x0030_0604];
++    let first_live = [0x0845_4103, 0x1083_0100];
++    let second_live = [0x0845_5103, 0x1084_0100];
++    let facts = node.gpus.facts_mut(gpu).unwrap();
++    facts.props.passthru = true;
++    facts.m10_link = Some(cached);
++
++    let input = m10_observed_bus_request(&[3, 0x2d]);
++    let mut expected = input;
++    assert_eq!(
++        gm107_bus_info_v2_reply(gpu, Some(cached), &mut expected),
++        status::OK
++    );
++    let mut first = input.to_vec();
++    let mut second = input.to_vec();
++    let mut engine = FakeM10BusInfoEngine::new(Some(first_live[0]), Some(first_live[1]));
++
++    let (rc, top) = escape_call_with_engine(&mut node, &mut engine, &call, &request, &mut first);
++    assert_eq!(rc, 0);
++    assert_eq!(word(&top, 28), status::OK.0);
++    assert_eq!(engine.reads, std::vec![(gpu, 0x88084), (gpu, 0x88088)]);
++    assert_eq!(first, expected, "observation changed first reply bytes");
++    assert_eq!(engine.diagnostics.len(), 2);
++    assert_eq!(engine.diagnostics[0].0, gpu);
++    assert_eq!(engine.diagnostics[0].1.index, 3);
++    assert_eq!(engine.diagnostics[0].1.live, Some(first_live[0]));
++    assert_eq!(engine.diagnostics[1].0, gpu);
++    assert_eq!(engine.diagnostics[1].1.index, 0x2d);
++    assert_eq!(engine.diagnostics[1].1.live, Some(first_live[1]));
++
++    engine.capability = Some(second_live[0]);
++    engine.status = Some(second_live[1]);
++    let (rc, top) = escape_call_with_engine(&mut node, &mut engine, &call, &request, &mut second);
++    assert_eq!(rc, 0);
++    assert_eq!(word(&top, 28), status::OK.0);
++    assert_eq!(
++        engine.reads,
++        std::vec![
++            (gpu, 0x88084),
++            (gpu, 0x88088),
++            (gpu, 0x88084),
++            (gpu, 0x88088),
++        ]
++    );
++    assert_eq!(second, first, "identical request changed reply bytes");
++    assert_eq!(second, expected, "observation changed second reply bytes");
++    assert_eq!(engine.diagnostics.len(), 4);
++    assert_eq!(engine.diagnostics[2].0, gpu);
++    assert_eq!(engine.diagnostics[2].1.index, 3);
++    assert_eq!(engine.diagnostics[2].1.live, Some(second_live[0]));
++    assert_eq!(engine.diagnostics[3].0, gpu);
++    assert_eq!(engine.diagnostics[3].1.index, 0x2d);
++    assert_eq!(engine.diagnostics[3].1.live, Some(second_live[1]));
++
++    let mut non_link = m10_observed_bus_request(&[0, 2, 0xb]).to_vec();
++    let mut non_link_engine = FakeM10BusInfoEngine::new(Some(0), Some(0));
++    let (rc, top) = escape_call_with_engine(
++        &mut node,
++        &mut non_link_engine,
++        &call,
++        &request,
++        &mut non_link,
++    );
++    assert_eq!(rc, 0);
++    assert_eq!(word(&top, 28), status::OK.0);
++    assert!(non_link_engine.reads.is_empty());
++    assert!(non_link_engine.diagnostics.is_empty());
++}
++
++#[test]
++fn m10_bus_info_observation_reads_pair_once_reports_both_and_preserves_reply() {
++    let cached = [0x0845_3103, 0x1081_0100, 0x0030_0604];
++    let live = [0x0845_4103, 0x1083_0100];
++    let mut expected = m10_observed_bus_request(&[3, 0x2d]);
++    let mut actual = expected;
++    assert_eq!(
++        gm107_bus_info_v2_reply(0x100, Some(cached), &mut expected),
++        status::OK
++    );
++    let mut observer = FakeM10BusInfoObserver::new(Some(live[0]), Some(live[1]));
++    assert_eq!(
++        gm107_bus_info_v2(0x100, Some(cached), &mut observer, &mut actual),
++        status::OK
++    );
++
++    assert_eq!(actual, expected, "observation changed reply bytes");
++    assert_eq!(
++        observer.reads,
++        std::vec![(0x100, 0x88084), (0x100, 0x88088)]
++    );
++    assert_eq!(observer.diagnostics.len(), 2);
++    assert_eq!(
++        observer.diagnostics[0],
++        (
++            0x100,
++            Gm107BusInfoDiagnostic {
++                index: 3,
++                reply: cached[0],
++                cached: cached[0],
++                live: Some(live[0]),
++                outcome: Gm107BusInfoMatch::MatchesCachedOnly,
++            },
++        )
++    );
++    assert_eq!(observer.diagnostics[1].0, 0x100);
++    assert_eq!(observer.diagnostics[1].1.index, 0x2d);
++    assert_eq!(observer.diagnostics[1].1.reply, 0x0020_2000);
++    assert_eq!(observer.diagnostics[1].1.cached, cached[1]);
++    assert_eq!(observer.diagnostics[1].1.live, Some(live[1]));
++    assert_eq!(
++        observer.diagnostics[1].1.outcome,
++        Gm107BusInfoMatch::MatchesCachedOnly
++    );
++}
++
++#[test]
++fn m10_bus_info_observation_reports_identical_samples_as_nondiscriminating() {
++    let cached = [0x0845_3103, 0x1081_0100, 0x0030_0604];
++    let mut params = m10_observed_bus_request(&[3, 0x2d]);
++    let mut observer = FakeM10BusInfoObserver::new(Some(cached[0]), Some(cached[1]));
++    assert_eq!(
++        gm107_bus_info_v2(0x100, Some(cached), &mut observer, &mut params),
++        status::OK
++    );
++    assert_eq!(observer.diagnostics.len(), 2);
++    assert!(observer
++        .diagnostics
++        .iter()
++        .all(|(_, diagnostic)| diagnostic.outcome == Gm107BusInfoMatch::LiveEqualsCached));
++}
++
++#[test]
++fn m10_bus_info_observation_records_failed_live_read_as_unavailable() {
++    let cached = [0x0845_3103, 0x1081_0100, 0x0030_0604];
++    let mut expected = m10_observed_bus_request(&[3, 0x2d]);
++    let mut actual = expected;
++    assert_eq!(
++        gm107_bus_info_v2_reply(0x100, Some(cached), &mut expected),
++        status::OK
++    );
++    let mut observer = FakeM10BusInfoObserver::new(None, Some(0x1083_0100));
++    assert_eq!(
++        gm107_bus_info_v2(0x100, Some(cached), &mut observer, &mut actual),
++        status::OK
++    );
++
++    assert_eq!(actual, expected, "failed live read changed reply bytes");
++    assert_eq!(
++        observer.reads,
++        std::vec![(0x100, 0x88084), (0x100, 0x88088)]
++    );
++    assert_eq!(observer.diagnostics[0].1.live, None);
++    assert_eq!(
++        observer.diagnostics[0].1.outcome,
++        Gm107BusInfoMatch::Unavailable
++    );
++    assert_eq!(
++        observer.diagnostics[1].1.outcome,
++        Gm107BusInfoMatch::MatchesCachedOnly
++    );
++}
++
++#[test]
++fn m10_bus_info_observation_skips_reads_without_link_indices() {
++    let cached = [0x0845_3103, 0x1081_0100, 0x0030_0604];
++    let mut params = m10_observed_bus_request(&[0, 2, 0xb]);
++    let mut observer = FakeM10BusInfoObserver::new(Some(0), Some(0));
++    assert_eq!(
++        gm107_bus_info_v2(0x100, Some(cached), &mut observer, &mut params),
++        status::OK
++    );
++    assert!(observer.reads.is_empty());
++    assert!(observer.diagnostics.is_empty());
++}
++
++#[test]
++fn m10_bus_info_observation_reads_both_words_for_either_link_index() {
++    let cached = [0x0845_3103, 0x1081_0100, 0x0030_0604];
++    for index in [3, 0x2d] {
++        let mut params = m10_observed_bus_request(&[index]);
++        let mut observer = FakeM10BusInfoObserver::new(Some(cached[0]), Some(cached[1]));
++        assert_eq!(
++            gm107_bus_info_v2(0x100, Some(cached), &mut observer, &mut params),
++            status::OK
++        );
++        assert_eq!(
++            observer.reads,
++            std::vec![(0x100, 0x88084), (0x100, 0x88088)]
++        );
++        assert_eq!(observer.diagnostics.len(), 1);
++        assert_eq!(observer.diagnostics[0].1.index, index);
++    }
++}
++
++#[test]
++fn m10_bus_info_comparison_distinguishes_live_cached_and_neither() {
++    assert_eq!(
++        gm107_bus_info_match(3, 1, Some(3)),
++        Gm107BusInfoMatch::MatchesLiveOnly
++    );
++    assert_eq!(
++        gm107_bus_info_match(1, 1, Some(3)),
++        Gm107BusInfoMatch::MatchesCachedOnly
++    );
++    assert_eq!(
++        gm107_bus_info_match(2, 1, Some(3)),
++        Gm107BusInfoMatch::MatchesNeither
++    );
++}
++
+ #[test]
+ fn m10_bus_info_v2_checks_count_and_unmeasured_indices() {
+     let (mut node, ctrl) = m10_control_fixture(CLASS_SUBDEVICE);

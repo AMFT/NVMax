@@ -10,6 +10,20 @@ const ACTIVE_FBPS: u32 = 0x120074;
 // to GPC/LTC and both ROP blocks before allowing graphics methods.
 // GM107 StateLoad L304072 initializes the graphics address-translation control.
 const GPC_MMU_CTRL: u32 = 0x418880;
+/// `0x418880` is a mirror, not a constant: stock writes
+/// `0xf300187f & read(0x100c80)` (`gr_load_sequence.rs:396-399`). The GM107
+/// trace confirms it on this chip, not just on GV100 - R `0x100c80` =
+/// `0x208000` at L304071, W `0x418880` = 0 at L304072, and
+/// `0xf300187f & 0x208000` is 0.
+///
+/// This die reads `0x208001` (bit 0 = 64 KiB big pages, matching the client
+/// page tables), so the same mirror yields 1. Programming a literal 0 left
+/// the GPC MMU claiming 128 KiB while the hub and the page tables said
+/// 64 KiB.
+const GPC_MMU_CTRL_MIRROR: u32 = 0xf300_187f;
+/// The register `0x418880` mirrors. Named for its role here; its hardware
+/// name is not established.
+const GPC_MMU_CTRL_MIRROR_SRC: u32 = 0x100c80;
 const REGISTERS: [u32; 11] = [
     GPC_MMU_CTRL,
     0x4188ac,
@@ -232,8 +246,11 @@ impl FifoSettings {
             FbTimeout::KeepCaptured => self.saved[8],
         };
         let bif_base = ((bar1 >> 26) & 0x3fff) as u32;
+        // Read immediately before the index-0 write, with no intervening
+        // write, which is where the stock trace puts it (L304071-304072).
+        let gpc_mmu_ctrl = GPC_MMU_CTRL_MIRROR & io.read32(GPC_MMU_CTRL_MIRROR_SRC)?;
         let values = [
-            0,
+            gpc_mmu_ctrl,
             partitions,
             (self.saved[2] & !0xf) | partitions,
             (self.saved[3] & !0xf) | partitions,
@@ -279,6 +296,7 @@ mod tests {
     struct Io {
         writes: Vec<(u32, u32)>,
         fail: Option<usize>,
+        hub_page_size: u32,
     }
 
     impl RegisterIo for Io {
@@ -295,6 +313,7 @@ mod tests {
                 // Stock's own default list writes these before the block.
                 0x418980 => 0x7777_7770,
                 0x41bfd4 => 0x0080_0000,
+                GPC_MMU_CTRL_MIRROR_SRC => self.hub_page_size,
                 _ => 0,
             })
         }
@@ -312,7 +331,7 @@ mod tests {
     #[test]
     fn stock_load_and_partial_failure_restore() {
         let writes = [
-            (GPC_MMU_CTRL, 0),
+            (GPC_MMU_CTRL, 1),
             (0x4188ac, 2),
             (0x408850, 2),
             (0x408958, 0x32),
@@ -328,6 +347,7 @@ mod tests {
             let mut io = Io {
                 writes: Vec::new(),
                 fail: (count < writes.len()).then_some(count),
+                hub_page_size: 0x0020_8001,
             };
             let mut config = FifoSettings::capture(&mut io).unwrap();
             assert_eq!(
@@ -360,6 +380,7 @@ mod tests {
         let mut io = Io {
             writes: Vec::new(),
             fail: None,
+            hub_page_size: 0x0020_8001,
         };
         let mut config = FifoSettings::capture(&mut io).unwrap();
         config
@@ -369,7 +390,7 @@ mod tests {
         assert_eq!(
             io.writes,
             [
-                (GPC_MMU_CTRL, 0),
+                (GPC_MMU_CTRL, 1),
                 (0x4188ac, 2),
                 (0x408850, 2),
                 (0x408958, 0x32),
@@ -392,6 +413,7 @@ mod tests {
         let mut io = Io {
             writes: Vec::new(),
             fail: None,
+            hub_page_size: 0x0020_8001,
         };
         let mut config = FifoSettings::capture(&mut io).unwrap();
         let mut state = FloorsweepState::new();
@@ -399,7 +421,7 @@ mod tests {
             .apply_with(&mut io, 0x1_0000_0000, FbTimeout::Stock, Some(&mut state))
             .unwrap();
         // The block sits between the 0x418880 mirror and the partition writes.
-        assert_eq!(io.writes[0], (GPC_MMU_CTRL, 0));
+        assert_eq!(io.writes[0], (GPC_MMU_CTRL, 1));
         assert_eq!(
             io.writes[1..10],
             [
@@ -429,6 +451,7 @@ mod tests {
         let mut io = Io {
             writes: Vec::new(),
             fail: None,
+            hub_page_size: 0x0020_8001,
         };
         let mut config = FifoSettings::capture(&mut io).unwrap();
         let mut state = FloorsweepState::new();
@@ -456,6 +479,7 @@ mod tests {
         let mut io = Io {
             writes: Vec::new(),
             fail: None,
+            hub_page_size: 0x0020_8001,
         };
         let mut config = FifoSettings::capture(&mut io).unwrap();
         let mut state = FloorsweepState::new();
@@ -464,9 +488,27 @@ mod tests {
             .unwrap();
         // No floorsweep register is read or written, and restore is a no-op.
         assert_eq!(io.writes.len(), 11);
-        assert_eq!(io.writes[0], (GPC_MMU_CTRL, 0));
+        assert_eq!(io.writes[0], (GPC_MMU_CTRL, 1));
         assert_eq!(io.writes[1], (0x4188ac, 2));
         state.restore(&mut io).unwrap();
         assert_eq!(io.writes.len(), 11);
+    }
+
+    #[test]
+    fn gpc_mmu_ctrl_is_the_computed_mirror() {
+        // Stock GM107 reads 0x100c80 = 0x208000 and writes 0x418880 = 0.
+        // This die reads 0x208001, so the same mirror yields 1. A constant
+        // would satisfy one of these and fail the other, so running both
+        // proves the value follows the read.
+        for (hub, expected) in [(0x0020_8000u32, 0u32), (0x0020_8001u32, 1u32)] {
+            let mut io = Io {
+                writes: Vec::new(),
+                fail: None,
+                hub_page_size: hub,
+            };
+            let mut config = FifoSettings::capture(&mut io).unwrap();
+            config.apply(&mut io, 0x1_0000_0000).unwrap();
+            assert_eq!(io.writes[0], (GPC_MMU_CTRL, expected));
+        }
     }
 }

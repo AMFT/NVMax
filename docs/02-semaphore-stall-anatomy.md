@@ -273,7 +273,7 @@ must not be read as provenance **[S]**.
 | `gr500918` | `0019999a` | `00800000` | — |
 | `gr418980` | `00043210` | `77777770` | tile map `0x418980..0x418994` (step 11) |
 | `gr41bfd4` | `0019999a` | `00800000` | `0x41bfd4 = 0x33334` on the newer chip (step 11) |
-| `gr418880` | `00000000` | `00000000` | now matches stock (was `00000001`) |
+| `gr418880` | `00000000` | `00000000` | matched stock in this trial (was `00000001`); the 2026-12-05 mirror build deliberately writes `1` — see §6.2 |
 | `PCI_COMMAND` | `0507` | `0107` | bus-master bit |
 
 **Caveat carried with the GM107 buffer [T]:** the documented load sequence these notes come from is
@@ -300,13 +300,56 @@ transfer automatically — the newer-chip figure `0x418880 = 1` is wrong for GM1
   therefore made the graphics-side MMU say 128 KiB while the hub and page tables say 64 KiB: **a mixed
   state**.
 - **This does not overturn the verdict.** Releases also failed in the earlier trial, when the graphics
-  side and the hub agreed. The recommended remedy is to revert `0x418880` to the computed mirror (which
-  would be `1` under the current 64 KiB tables), or to move **both** `0x100c80` bit 0 and the
+  side and the hub agreed. The recommended remedy was to revert `0x418880` to the computed mirror
+  (which would be `1` under the current 64 KiB tables), or to move **both** `0x100c80` bit 0 and the
   page-table big-page size to 128 KiB together. The mixed state should not be kept.
+- **Update (2026-12-05):** the first remedy was implemented and executed — `0x418880` is now written
+  as the computed mirror (`30799aa`), the mixed state is gone, and the stall did not move. See §6.2.
 
 **Not a divergence:** `0x4188b4` / `0x4188b8` (graphics MMU write/read pages) read
 `0x01ff6600` / `0x01ff6800` in the standalone, identical to stock's writes (L304075-6). The standalone
 never writes them, so the values are inherited **[T]**.
+
+### 6.2 The mirror fix, executed — a second closed negative
+
+The first remedy from §6.1 was implemented on 2026-12-05 as its own commit (`30799aa`, "Write the
+computed 0x418880 mirror instead of a literal 0"). Only `src/nvidia/src/fifo/gm107.rs` changed: the
+register is written as `0xf300187f & read(0x100c80)` instead of a literal `0`, with new constants
+`GPC_MMU_CTRL_MIRROR = 0xf300_187f` and `GPC_MMU_CTRL_MIRROR_SRC = 0x100c80` **[A]**. A new test,
+`gpc_mmu_ctrl_is_the_computed_mirror`, runs the mirror against both `0x208000` (stock's hub → `0`)
+and `0x208001` (this die → `1`), so a pinned constant would fail one of the two **[A]**.
+
+Before hardware: 6/6 `fifo::gm107` tests, `cargo fmt --check` and `cargo clippy --all-targets
+-D warnings` clean, `make modules` rc 0 with all ten `check_kernel_module.py` checks passing, zero
+GOT relocations, `largest_stack 1000`; module
+`118838c05b6f88eb3ad2d4a2607eebb6d4b8a206fcc3a6b054345fd86af71d24`; offline gate **37 PASS / 0 FAIL**,
+`tests passed 1073 failed 0` **[O]**.
+
+On the die (tag `20261205-111704-714114`), `gr418880` reads `00000001` — deliberately, as the mirror
+of this die's own `0x100c80 = 0x208001` under 64 KiB page tables, and not the earlier accidental `1`
+that the 2026-12-04 correction removed **[T]**. The same run is the first in which the floorsweep
+registers agree with stock:
+
+| register | stock | ours before | ours now |
+|---|---|---|---|
+| `gr503018` | `1` | `0` | **`1`** |
+| `gr500910` | `40040005` | `40010001` | **`40040005`** |
+| `gr500914` | `00000105` | `00000301` | **`00000105`** |
+| `gr500918` | `0019999a` | `00800000` | **`0019999a`** |
+| `gr418980` | `00043210` | `77777770` | **`00043210`** |
+| `gr41bfd4` | `0019999a` | `00800000` | **`0019999a`** |
+| `gr418880` | `0` | `0` | **`1`** — deliberate |
+
+Still divergent and untouched by either change: `gr40013c` (stock `003901f3`, ours `0`), `gr400124`
+(stock `2`, ours `0`), `gr409b00` (stock `801ff04f`, ours `801fb341`), `gr2640` (stock `10053005`,
+ours `10003000`) **[T]**.
+
+**The stall did not move.** Every stall observable is identical to the baseline and to the floorsweep
+runs: unit0 `put` / `get` / `fetch` = `0xa` / `0x9` / `0xa` at all six phases; semaphore `ff70 = 1` /
+`fff0 = 0`; `command_ok = 1`, `command = 0107`, `flush = 00048800`; readback 0/64 with every word
+`00000000`; teardown `4d430013 fffffff0`; `NV_RS_VFIO_RMMOD_FAIL`; 39 × `0x56` **[T]**. Six register
+divergences eliminated and the floorsweep state matching stock exactly did not move it. Full write-up:
+*13-gm107-gpc-mmu-mirror.md*.
 
 ## 7. The three candidate mechanisms, and what would settle them
 
@@ -335,11 +378,11 @@ Stated plainly, in descending order of how much it would matter if resolved:
    rather than dropping or misrouting it. The step-1 analysis of the semaphore-write path established
    *who* issues the release and *to what address*; it did not observe the issue.
 3. **Whether the graphics MMU control mirror, the framebuffer-partition registers, or the floorsweep
-   block is causal.** Each is a clean, isolated, single-variable trial that has been ranked but not
-   executed — with one exception: the `0x418880` trial has been executed and produced a clean negative.
-   Since this was written the **floorsweep block has been implemented, executed on the die, and closed
-   negative**: it wrote the same nine registers with the same values stock writes, and every stall
-   observable stayed byte-identical. See *12-gm107-floorsweep-block.md*.
+   block is causal.** Each was a clean, isolated, single-variable trial that had been ranked but not
+   executed. **All three have now been executed, and all three are clean negatives:** the `0x418880`
+   correction (2026-12-04, §6); the **floorsweep block** (2026-12-05 — it wrote the same nine
+   registers with the same values stock writes, and every stall observable stayed byte-identical; see
+   *12-gm107-floorsweep-block.md*); and the **`0x418880` mirror fix** (2026-12-05, §6.2).
 4. **The identity of the channel instance the graphics pushbuffers' releases were issued against.**
    The available captures did not record USERD addresses, instance-page contents, RAMFC images, or raw
    runlist words, so this question was untestable from the existing artifacts. A paired identity
@@ -361,7 +404,9 @@ Preserved so that they are not re-derived or reintroduced:
   variable was isolated, corrected and verified, and the outcome did not change **[T]**.
 - **The `0x418880` correction is not clean on the mirror point.** The verdict stands because releases
   also failed when the two sides agreed, but the correction introduced a mixed 128 KiB / 64 KiB state
-  that should not be kept (§6.1) **[A]** **[T]**.
+  that should not be kept (§6.1) **[A]** **[T]**. **Resolved 2026-12-05:** the mirror fix (`30799aa`)
+  removed the mixed state — the register now follows `0x100c80`, reads `1` on this die, and the
+  stall is unchanged (§6.2).
 - **A page-directory difference between stock and the standalone was withdrawn.** A ranked
   difference that compared the BAR1 translation directory against the channel's own page directory was
   withdrawn because it compared two different objects; what remains is a single open single-field

@@ -1,0 +1,30 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef NV_RS_PCI_DRIVER_H
+#define NV_RS_PCI_DRIVER_H
+enum nv_rs_probe_mode {
+    NV_RS_PROBE_NORMAL,
+    NV_RS_PROBE_M10_INVENTORY,
+    NV_RS_PROBE_M10_UNSUPPORTED,
+};
+
+/* M10 has 8 GiB per PCI function. The legacy engine allocator assumes a
+ * larger framebuffer and has no verified M10 physical bounds. */
+static inline enum nv_rs_probe_mode nv_rs_choose_probe_mode(
+    unsigned int vendor, unsigned int device, bool m10_probe_only,
+    bool runtime_engines)
+{
+    if (vendor != 0x10de || device != 0x13bd)
+        return NV_RS_PROBE_NORMAL;
+    if (m10_probe_only && !runtime_engines)
+        return NV_RS_PROBE_M10_INVENTORY;
+    return NV_RS_PROBE_M10_UNSUPPORTED;
+}
+
+static inline bool nv_rs_is_gm107_boot_id(unsigned int boot0)
+{
+    return ((boot0 >> 20) & 0x1ff) == 0x117;
+}
+
+int nv_rs_pci_driver_register(void);
+void nv_rs_pci_driver_unregister(void);
+#endif

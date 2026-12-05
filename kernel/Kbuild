@@ -1,0 +1,9 @@
+# Diagnostic module only. Deliberately does not produce NVIDIA driver names.
+obj-m += nvidia_rs.o
+nvidia_rs-y := nvidia/diagnostic.o nvidia/rmapi_node.o nvidia/uvm_node.o nvidia/uvm_iface_exports.o nvidia/modeset_iface_exports.o nvidia/pci_driver.o nvidia/gpu_owner.o nvidia/pci_adapter.o nvidia/dma_adapter.o nvidia/dmabuf_p2p.o nvidia/gm107_peer_provider.o nvidia/hwmon_adapter.o nvidia/irq_adapter.o nvidia/clock_adapter.o nvidia/clock_store_adapter.o nvidia/registry_adapter.o nvidia/software_manager_adapter.o nvidia/nano_timer_adapter.o nvidia/event_work_adapter.o nvidia/scheduling_adapter.o nvidia/thread_adapter.o nvidia/thread_state_adapter.o nvidia/memory_copy.o nvidia/rom_buffer.o nvidia/rom_fw_adapter.o nvidia/rom_acpi_adapter.o nvidia/rust-core.o
+# Record Kbuild command metadata for modpost, as with shipped binary objects.
+quiet_cmd_rustcopy = RUSTOBJ $@
+      cmd_rustcopy = cp $< $@
+targets += nvidia/rust-core.o
+$(obj)/nvidia/rust-core.o: $(src)/nvidia/nv-rust.o_binary FORCE
+	$(call if_changed,rustcopy)

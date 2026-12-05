@@ -1,0 +1,2148 @@
+diff --git a/kernel-open/nvidia/gpu_owner.c b/kernel-open/nvidia/gpu_owner.c
+index b85fe70..1bdedb6 100644
+--- a/kernel-open/nvidia/gpu_owner.c
++++ b/kernel-open/nvidia/gpu_owner.c
+@@ -6,6 +6,8 @@
+ #include <linux/atomic.h>
+ #include <linux/completion.h>
+ #include <linux/kthread.h>
++#include <linux/sched.h>
++#include <linux/sched/task.h>
+ #include <linux/wait.h>
+ #include <linux/mutex.h>
+ #include <linux/interrupt.h>
+@@ -40,6 +42,8 @@ struct nv_rs_gpu_owner {
+     struct completion runtime_gr_reset_done;
+     struct completion runtime_hshub_done;
+     wait_queue_head_t runtime_wq;
++    struct task_struct *runtime_task;
++    bool runtime_pinned;
+     bool runtime_started;
+     bool runtime_parked;
+     bool runtime_stop_req;
+@@ -401,6 +405,15 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+         mutex_unlock(&owner->runtime_lock);
+         return err;
+     }
++    if (!try_module_get(THIS_MODULE)) {
++        mutex_unlock(&owner->runtime_lock);
++        return -ENODEV;
++    }
++    if (!nv_rs_pci_get(owner->pci)) {
++        module_put(THIS_MODULE);
++        mutex_unlock(&owner->runtime_lock);
++        return -ENODEV;
++    }
+     init_completion(&owner->runtime_ready);
+     init_completion(&owner->runtime_stop);
+     init_completion(&owner->runtime_stopped);
+@@ -425,25 +438,39 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
+     }
+     if (slot < 0) {
+         mutex_unlock(&runtime_owner_lock);
++        nv_rs_pci_put(owner->pci);
++        module_put(THIS_MODULE);
+         mutex_unlock(&owner->runtime_lock);
+         return -ENOSPC;
+     }
+     nv_rs_runtime_owners[slot] = owner;
+     mutex_unlock(&runtime_owner_lock);
+-    task = kthread_run(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
++    task = kthread_create(runtime_kthread_fn, owner, "nvidia_rs_rt%d", slot);
+     if (IS_ERR(task)) {
+         mutex_lock(&runtime_owner_lock);
+         if (nv_rs_runtime_owners[slot] == owner)
+             nv_rs_runtime_owners[slot] = NULL;
+         mutex_unlock(&runtime_owner_lock);
++        nv_rs_pci_put(owner->pci);
++        module_put(THIS_MODULE);
+         err = PTR_ERR(task);
+         mutex_unlock(&owner->runtime_lock);
+         return err;
+     }
++    get_task_struct(task);
++    owner->runtime_task = task;
++    owner->runtime_pinned = true;
++    wake_up_process(task);
+     wait_for_completion(&owner->runtime_ready);
+     err = owner->runtime_error;
+     if (err) {
+         wait_for_completion(&owner->runtime_stopped);
++        kthread_stop(task);
++        put_task_struct(task);
++        owner->runtime_task = NULL;
++        owner->runtime_pinned = false;
++        nv_rs_pci_put(owner->pci);
++        module_put(THIS_MODULE);
+     } else {
+         owner->runtime_started = true;
+     }
+@@ -483,15 +510,26 @@ int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner)
+         wake_up(&owner->runtime_wq);
+         complete(&owner->runtime_stop);
+         wait_for_completion(&owner->runtime_stopped);
++        if (owner->runtime_task) {
++            kthread_stop(owner->runtime_task);
++            put_task_struct(owner->runtime_task);
++            owner->runtime_task = NULL;
++        }
+         err = READ_ONCE(owner->runtime_stop_error);
+         if (!err) {
++            if (owner->runtime_pinned) {
++                owner->runtime_pinned = false;
++                nv_rs_pci_put(owner->pci);
++                module_put(THIS_MODULE);
++            }
+             owner->runtime_started = false;
+             owner->runtime_parked = false;
+         } else {
+             /* The teardown failed. The engine still holds its PCI pointer
+              * and its reservations, so the owner is not cleared as if the
+-             * teardown had succeeded, and the failure is remembered: a
+-             * second stop returns it and a reopen reports it instead of
++             * teardown had succeeded, its (THIS_MODULE, nv_rs_pci) runtime
++             * pin stays permanently retained, and the failure is remembered:
++             * a second stop returns it and a reopen reports it instead of
+              * reporting a stale success. */
+             owner->runtime_stop_failed = true;
+             pr_err("nvidia_rs: runtime teardown failed (%d); the owner stays started\n", err);
+diff --git a/kernel-open/nvidia/pci_driver.c b/kernel-open/nvidia/pci_driver.c
+index 830b05f..77a4c6a 100644
+--- a/kernel-open/nvidia/pci_driver.c
++++ b/kernel-open/nvidia/pci_driver.c
+@@ -7,6 +7,7 @@
+ #endif
+ #include <linux/pm.h>
+ #include <linux/interrupt.h>
++#include <linux/list.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/slab.h>
+@@ -89,6 +90,11 @@ module_param(m10_probe_mc_reset, bool, 0400);
+ MODULE_PARM_DESC(m10_probe_mc_reset, "Observe the GM107 cold full-reset acknowledgement in the level 2 guest diagnostic");
+ bool nv_rs_m10_mc_probe_requested(void) { return m10_probe_mc_reset; }
+ 
++static bool m10_reset_wedged_on_remove;
++module_param(m10_reset_wedged_on_remove, bool, 0644);
++MODULE_PARM_DESC(m10_reset_wedged_on_remove,
++                 "Opt-in secondary bus reset of an isolated PEX8747 downstream port when a single Tesla M10 die wedges on remove (default: 0)");
++
+ bool nv_rs_m10_ring_requested(void) { return m10_init_ring || m10_runtime; }
+ 
+ static bool nv_rs_is_tesla_m10_pdev(const struct pci_dev *pdev)
+@@ -529,6 +535,30 @@ static void nv_rs_aer_sync_device_irqs(struct pci_dev *pdev)
+     }
+ }
+ 
++/*
++ * Drain PCIe in-flight transactions (PCI_EXP_DEVSTA_TRPND, e.g. GM107 GEQUAL
++ * semaphore reads or 0x100c10 sysmembar flush writes) after clearing
++ * PCI_COMMAND_MASTER. Sleeps via pci_wait_for_pending_transaction(), so MUST
++ * NEVER be called while holding nv_rs_aer_lock, nv_rs_rmapi_lock, or spinlocks.
++ */
++static bool nv_rs_pci_drain_trpnd_unlocked(struct pci_dev *pdev)
++{
++    u16 cmd = 0;
++
++    if (!pdev || pci_dev_is_disconnected(pdev))
++        return true;
++    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL ||
++        cmd == 0xffff)
++        return true;
++    if (!pci_wait_for_pending_transaction(pdev)) {
++        dev_warn(&pdev->dev,
++                 "nvidia_rs: PCIe pending transactions (TRPND) did not drain on %s after clearing bus master\n",
++                 pci_name(pdev));
++        return false;
++    }
++    return true;
++}
++
+ static void nv_rs_aer_fence_domain_locked(struct nv_rs_bound_gpu *src,
+                                           bool perm_failure)
+ {
+@@ -764,10 +794,87 @@ void nv_rs_pci_fence_wedged_single(struct pci_dev *pdev)
+         pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
+     mutex_unlock(&nv_rs_aer_lock);
+ 
++    (void)nv_rs_pci_drain_trpnd_unlocked(pdev);
+     (void)nv_rs_rmapi_revoke_pci_io(pdev);
+     nv_rs_aer_sync_device_irqs(pdev);
+ }
+ 
++/*
++ * Verify that `pdev` is a Tesla M10 endpoint isolated as the sole function on
++ * its own dedicated PCIe switch Downstream Port secondary bus (PEX8747 layout:
++ * 44:00.0, 45:00.0, 46:00.0, 47:00.0), with no sibling devices or child buses.
++ * Rejects root ports (VFIO/host root bus), upstream bridges, and shared buses.
++ */
++bool nv_rs_m10_can_reset_single_die_bus(struct pci_dev *pdev)
++{
++    struct pci_bus *bus;
++    struct pci_dev *bridge;
++
++    if (!nv_rs_is_tesla_m10_pdev(pdev) || pdev->subordinate)
++        return false;
++    bus = pdev->bus;
++    if (!bus || !bus->self)
++        return false;
++    bridge = bus->self;
++    if (!pci_is_pcie(bridge) || pci_pcie_type(bridge) != PCI_EXP_TYPE_DOWNSTREAM)
++        return false;
++    if (!list_is_singular(&bus->devices) ||
++        list_first_entry(&bus->devices, struct pci_dev, bus_list) != pdev)
++        return false;
++    if (!list_empty(&bus->children))
++        return false;
++    return true;
++}
++
++/*
++ * Tier 2 per-die recovery helper: issues a Secondary Bus Reset ONLY on the
++ * isolated PEX8747 Downstream Port above `pdev` after verifying topology
++ * isolation (-EXDEV) and full DMA/TRPND/VMA/fd quiescence (-EBUSY), leaving
++ * PEX8747 sibling dies 1..3 completely untouched. Restores BAR decoding and
++ * BAR5 I/O quirk afterward while keeping PCI_COMMAND_MASTER cleared.
++ */
++int nv_rs_m10_try_reset_wedged_die_bus(struct pci_dev *pdev)
++{
++    u16 cmd = 0;
++    u16 devsta = 0;
++    int rc;
++
++    if (!pdev)
++        return -EINVAL;
++    if (!nv_rs_m10_can_reset_single_die_bus(pdev))
++        return -EXDEV;
++    if (!nv_rs_pdev_is_aer_fenced(pdev))
++        return -EBUSY;
++    if (pci_dev_is_disconnected(pdev) ||
++        pci_read_config_word(pdev, PCI_COMMAND, &cmd) != PCIBIOS_SUCCESSFUL ||
++        cmd == 0xffff || (cmd & PCI_COMMAND_MASTER))
++        return -EBUSY;
++    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &devsta) == 0 &&
++        (devsta == 0xffff || (devsta & PCI_EXP_DEVSTA_TRPND)))
++        return -EBUSY;
++    if (nv_rs_rmapi_has_active_clients(pdev))
++        return -EBUSY;
++
++    rc = pci_reset_bus(pdev);
++    if (rc) {
++        dev_warn(&pdev->dev,
++                 "nvidia_rs: isolated PEX8747 downstream-port bus reset failed on %s (%d)\n",
++                 pci_name(pdev), rc);
++        return rc;
++    }
++
++    pci_restore_state(pdev);
++    nv_rs_m10_disable_io_bar5(pdev);
++    pci_clear_master(pdev);
++    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) == PCIBIOS_SUCCESSFUL &&
++        cmd != 0xffff && (cmd & PCI_COMMAND_MASTER))
++        pci_write_config_word(pdev, PCI_COMMAND, cmd & ~PCI_COMMAND_MASTER);
++    dev_info(&pdev->dev,
++             "nvidia_rs: completed isolated PEX8747 downstream-port bus reset on wedged die %s (siblings untouched)\n",
++             pci_name(pdev));
++    return 0;
++}
++
+ static void nv_rs_remove(struct pci_dev *pdev)
+ {
+     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
+@@ -785,6 +892,13 @@ static void nv_rs_remove(struct pci_dev *pdev)
+                  "nvidia_rs: runtime teardown failed (%d) during remove; fencing wedged die %s (siblings untouched)\n",
+                  stop_err, pci_name(pdev));
+         nv_rs_pci_fence_wedged_single(pdev);
++        if (m10_reset_wedged_on_remove) {
++            int rst_err = nv_rs_m10_try_reset_wedged_die_bus(pdev);
++            if (rst_err)
++                dev_warn(&pdev->dev,
++                         "nvidia_rs: skipped isolated downstream-port bus reset on wedged die %s (%d)\n",
++                         pci_name(pdev), rst_err);
++        }
+     }
+     nv_rs_bound_unregister(pdev);
+     pci_set_drvdata(pdev, NULL);
+@@ -1106,10 +1220,11 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
+     if (!need_revoke)
+         return res;
+ 
+-    /* Revoke userspace BAR/USERD VMAs and drain in-flight IRQs outside
+-     * nv_rs_aer_lock so lock hierarchy (nv_rs_aer_lock vs nv_rs_rmapi_lock
+-     * vs mmap_lock) never inverts and IRQs finish before pci_disable_device. */
++    /* Drain TRPND, revoke userspace BAR/USERD VMAs, and drain in-flight IRQs
++     * outside nv_rs_aer_lock so sleeping calls never invert lock hierarchy. */
+     for (i = 0; i < sib_count; i++) {
++        if (!perm_failure)
++            (void)nv_rs_pci_drain_trpnd_unlocked(sib_devs[i]);
+         if (nv_rs_rmapi_revoke_pci_io(sib_devs[i]))
+             had_open_io = true;
+         nv_rs_aer_sync_device_irqs(sib_devs[i]);
+@@ -1135,6 +1250,27 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
+     return res;
+ }
+ 
++static void nv_rs_aer_fence_and_drain_failed_reset(struct nv_rs_bound_gpu *entry)
++{
++    struct pci_dev *sib_devs[NV_RS_MAX_BOUND_GPUS];
++    int i, sib_count = 0;
++
++    nv_rs_aer_fence_domain_locked(entry, true);
++    for (i = 0; i < NV_RS_MAX_BOUND_GPUS; i++) {
++        struct nv_rs_bound_gpu *e = &nv_rs_bound_gpus[i];
++
++        if (!e->in_use || !nv_rs_aer_same_domain(entry, e))
++            continue;
++        sib_devs[sib_count++] = pci_dev_get(e->pdev);
++    }
++    mutex_unlock(&nv_rs_aer_lock);
++
++    for (i = 0; i < sib_count; i++) {
++        (void)nv_rs_pci_drain_trpnd_unlocked(sib_devs[i]);
++        pci_dev_put(sib_devs[i]);
++    }
++}
++
+ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
+ {
+     struct nv_rs_bound_gpu *entry;
+@@ -1164,8 +1300,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
+         dev_err(&pdev->dev,
+                 "nvidia_rs: PCIe AER slot_reset pci_enable_device_mem failed (%d)\n",
+                 err);
+-        nv_rs_aer_fence_domain_locked(entry, true);
+-        mutex_unlock(&nv_rs_aer_lock);
++        nv_rs_aer_fence_and_drain_failed_reset(entry);
+         return PCI_ERS_RESULT_DISCONNECT;
+     }
+     entry->aer_disabled = false;
+@@ -1179,8 +1314,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
+         dev_err(&pdev->dev,
+                 "nvidia_rs: PCIe AER slot_reset BAR0 BOOT0 check failed (err=%d boot0=0x%08x); failing closed across fault domain\n",
+                 err, boot0);
+-        nv_rs_aer_fence_domain_locked(entry, true);
+-        mutex_unlock(&nv_rs_aer_lock);
++        nv_rs_aer_fence_and_drain_failed_reset(entry);
+         return PCI_ERS_RESULT_DISCONNECT;
+     }
+     if (!entry->aer_needs_rebind)
+diff --git a/kernel-open/nvidia/pci_driver.h b/kernel-open/nvidia/pci_driver.h
+index 38ce1cc..e2ae35c 100644
+--- a/kernel-open/nvidia/pci_driver.h
++++ b/kernel-open/nvidia/pci_driver.h
+@@ -28,6 +28,8 @@ static inline bool nv_rs_is_gm107_boot_id(unsigned int boot0)
+ struct pci_dev;
+ bool nv_rs_is_hypervisor(void);
+ void nv_rs_pci_fence_wedged_single(struct pci_dev *pdev);
++bool nv_rs_m10_can_reset_single_die_bus(struct pci_dev *pdev);
++int nv_rs_m10_try_reset_wedged_die_bus(struct pci_dev *pdev);
+ int nv_rs_pci_driver_register(void);
+ void nv_rs_pci_driver_unregister(void);
+ #endif
+diff --git a/kernel-open/nvidia/rmapi_node.c b/kernel-open/nvidia/rmapi_node.c
+index 3a67663..7f5788f 100644
+--- a/kernel-open/nvidia/rmapi_node.c
++++ b/kernel-open/nvidia/rmapi_node.c
+@@ -144,6 +144,7 @@ struct nv_rs_rmapi_gpu_node {
+     /* True once any IO mapping was established for this GPU generation; keeps
+      * AER fail-closed even if an open fd closed while a VMA stayed mapped. */
+     bool ever_had_io_mmap;
++    atomic_t active_io_vmas;
+     /* Monotonic revocation sequence incremented under nv_rs_rmapi_lock on
+      * every AER fence or GPU removal; lets nv_rs_rmapi_mmap() detect a race
+      * with remap_pfn_range() after dropping nv_rs_rmapi_lock. */
+@@ -976,6 +977,7 @@ static int nv_rs_rmapi_release(struct inode *inode, struct file *file)
+     put_pid(context->opener_tgid);
+     if (context->control)
+         fput(context->control);
++    file->private_data = NULL;
+     kfree(context);
+     /* Return pooled system pages to the OS after client teardown (both control-fd
+      * and per-GPU device-fd closes run through here), outside nv_rs_rmapi_lock. */
+@@ -1283,16 +1285,22 @@ static void nv_rs_rmapi_io_vma_open(struct vm_area_struct *vma)
+ {
+     struct nv_rs_rmapi_file *context =
+         vma && vma->vm_file ? vma->vm_file->private_data : NULL;
++    struct nv_rs_rmapi_gpu_node *node = vma ? vma->vm_private_data : NULL;
+     if (context)
+         atomic_inc(&context->active_io_vmas);
++    if (node)
++        atomic_inc(&node->active_io_vmas);
+ }
+ 
+ static void nv_rs_rmapi_io_vma_close(struct vm_area_struct *vma)
+ {
+     struct nv_rs_rmapi_file *context =
+         vma && vma->vm_file ? vma->vm_file->private_data : NULL;
++    struct nv_rs_rmapi_gpu_node *node = vma ? vma->vm_private_data : NULL;
+     if (context)
+         atomic_dec(&context->active_io_vmas);
++    if (node)
++        atomic_dec(&node->active_io_vmas);
+ }
+ 
+ static const struct vm_operations_struct nv_rs_rmapi_io_vm_operations = {
+@@ -1383,6 +1391,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
+         else
+             vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+         NV_RS_VM_FLAGS_SET(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
++        vma->vm_private_data = node;
+         vma->vm_ops = &nv_rs_rmapi_io_vm_operations;
+ 
+         ret = remap_pfn_range(vma, vma->vm_start, io_phys >> PAGE_SHIFT,
+@@ -1399,6 +1408,7 @@ static int nv_rs_rmapi_mmap(struct file *file, struct vm_area_struct *vma)
+             return -ENODEV;
+         }
+         atomic_inc(&context->active_io_vmas);
++        atomic_inc(&node->active_io_vmas);
+         mutex_unlock(&nv_rs_rmapi_lock);
+ 
+         if (is_userd && nv_rs_runtime_engines())
+@@ -1675,6 +1685,35 @@ void nv_rs_rmapi_unfence_pci_io(struct pci_dev *pdev)
+     mutex_unlock(&nv_rs_rmapi_lock);
+ }
+ 
++bool nv_rs_rmapi_has_active_clients(struct pci_dev *pdev)
++{
++    struct nv_rs_rmapi_file *file;
++    bool active = false;
++    int i;
++
++    if (!pdev)
++        return false;
++    mutex_lock(&nv_rs_rmapi_lock);
++    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
++        if (nv_rs_rmapi_gpu_nodes[i].pdev != pdev)
++            continue;
++        if (atomic_read(&nv_rs_rmapi_gpu_nodes[i].active_io_vmas) > 0) {
++            active = true;
++            break;
++        }
++        list_for_each_entry(file, &nv_rs_rmapi_open_devices, device_link) {
++            if (file->gpu == i) {
++                active = true;
++                break;
++            }
++        }
++        if (active)
++            break;
++    }
++    mutex_unlock(&nv_rs_rmapi_lock);
++    return active;
++}
++
+ /* The PCI function is leaving. Files of its device node may still be open: they keep
+  * working as files (their clients are freed at release), but the GPU is gone from the
+  * table, its devices are freed here and new opens fail. */
+diff --git a/kernel-open/nvidia/rmapi_node.h b/kernel-open/nvidia/rmapi_node.h
+index f186580..03e6c6a 100644
+--- a/kernel-open/nvidia/rmapi_node.h
++++ b/kernel-open/nvidia/rmapi_node.h
+@@ -28,5 +28,6 @@ void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+  * revoke returns true if any open device file or IO mapping existed on pdev. */
+ bool nv_rs_rmapi_revoke_pci_io(struct pci_dev *pdev);
+ void nv_rs_rmapi_unfence_pci_io(struct pci_dev *pdev);
++bool nv_rs_rmapi_has_active_clients(struct pci_dev *pdev);
+ u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
+ #endif
+diff --git a/kernel-open/nvidia/uvm_node.c b/kernel-open/nvidia/uvm_node.c
+index 197f1e1..b30cc4a 100644
+--- a/kernel-open/nvidia/uvm_node.c
++++ b/kernel-open/nvidia/uvm_node.c
+@@ -324,10 +324,31 @@ bool nv_rs_rmapi_map_uvm_page(void *owner, u64 token, u64 index, u64 *dma)
+ bool nv_rs_uvm_maxwell_stopped(void *opaque)
+ {
+     struct maxwell_uvm_owner *owner = opaque;
+-    u16 command;
+-    return nv_rs_pci_is_removed(owner->pci) &&
+-           pci_read_config_word(to_pci_dev(owner->device), PCI_COMMAND, &command) == 0 &&
+-           !(command & PCI_COMMAND_MASTER);
++    struct pci_dev *pdev;
++    u16 command = 0;
++    u16 devsta = 0;
++
++    if (!owner || !nv_rs_pci_is_removed(owner->pci))
++        return false;
++    if (!owner->device)
++        return true;
++    pdev = to_pci_dev(owner->device);
++    /* Gap 3: if PCIe function is disconnected or config space reads 0xffff
++     * (link-down / D3cold), no further endpoint TLPs can complete; treat as
++     * stopped so nv_rs_uvm_retire_work does not spin forever. */
++    if (pci_dev_is_disconnected(pdev) ||
++        pci_read_config_word(pdev, PCI_COMMAND, &command) != PCIBIOS_SUCCESSFUL ||
++        command == 0xffff)
++        return true;
++    if (command & PCI_COMMAND_MASTER)
++        return false;
++    /* Require PCI_EXP_DEVSTA_TRPND == 0 before unmapping UVM PDB/PTE/sysmem
++     * pages so in-flight GEQUAL read TLPs or 0x100c10 sysmembar flush writes
++     * drain before host DMA pages are returned to the allocator. */
++    if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &devsta) == 0 &&
++        devsta != 0xffff && (devsta & PCI_EXP_DEVSTA_TRPND))
++        return false;
++    return true;
+ }
+ 
+ void nv_rs_uvm_maxwell_close(void *opaque)
+diff --git a/tests/pci-aer/include/linux/nv_rs_aer_mock.h b/tests/pci-aer/include/linux/nv_rs_aer_mock.h
+index 6800b36..506f2b4 100644
+--- a/tests/pci-aer/include/linux/nv_rs_aer_mock.h
++++ b/tests/pci-aer/include/linux/nv_rs_aer_mock.h
+@@ -118,6 +118,65 @@ static inline void *memchr_inv(const void *s, int c, size_t n)
+     return NULL;
+ }
+ 
++/* Deterministic lifetime & refcount tracking for offline verification */
++struct task_struct;
++struct nv_mock_watch_slot {
++    const void *ptr;
++    bool in_use;
++    bool freed;
++};
++struct nv_mock_lifetime_state {
++    int module_refs;
++    bool module_dying;
++    int kthread_create_fail_err;
++    int kthreads_created;
++    int kthread_wakes;
++    int kthread_stops;
++    int caller_task_refs;
++    int live_tasks;
++    int tasks_freed;
++    int kzalloc_live;
++    int pci_freed_count;
++    int owner_freed_count;
++    void (*on_wake)(struct task_struct *t);
++    struct nv_mock_watch_slot pci_watch[16];
++    struct nv_mock_watch_slot owner_watch[16];
++};
++static struct nv_mock_lifetime_state nv_mock_lt __attribute__((unused));
++
++static inline void nv_mock_lt_reset(void)
++{
++    void (*saved_on_wake)(struct task_struct *) = nv_mock_lt.on_wake;
++    memset(&nv_mock_lt, 0, sizeof(nv_mock_lt));
++    nv_mock_lt.on_wake = saved_on_wake;
++}
++static inline int nv_mock_watch_pci(const void *p)
++{
++    for (int i = 0; i < 16; i++) {
++        if (!nv_mock_lt.pci_watch[i].in_use) {
++            nv_mock_lt.pci_watch[i].ptr = p;
++            nv_mock_lt.pci_watch[i].in_use = true;
++            nv_mock_lt.pci_watch[i].freed = false;
++            return i;
++        }
++    }
++    assert(0 && "pci_watch full");
++    return -1;
++}
++static inline int nv_mock_watch_owner(const void *p)
++{
++    for (int i = 0; i < 16; i++) {
++        if (!nv_mock_lt.owner_watch[i].in_use) {
++            nv_mock_lt.owner_watch[i].ptr = p;
++            nv_mock_lt.owner_watch[i].in_use = true;
++            nv_mock_lt.owner_watch[i].freed = false;
++            return i;
++        }
++    }
++    assert(0 && "owner_watch full");
++    return -1;
++}
++
+ /* MMIO & memory */
+ static inline u32 readl(const volatile void __iomem *a) { return *(const volatile u32 *)a; }
+ static inline void writel(u32 v, volatile void __iomem *a) { *(volatile u32 *)a = v; }
+@@ -125,15 +184,51 @@ static inline u32 ioread32(const volatile void __iomem *a) { return *(const vola
+ static inline void memset_io(void __iomem *a, int v, size_t n) { memset(a, v, n); }
+ static inline void memcpy_fromio(void *d, const void __iomem *s, size_t n) { memcpy(d, s, n); }
+ static inline void mb(void) {}
+-static inline void *kzalloc(size_t n, int f) { (void)f; return calloc(1, n); }
+-static inline void kfree(const void *p) { free((void *)p); }
++static inline void *kzalloc(size_t n, int f)
++{
++    (void)f;
++    void *p = calloc(1, n);
++    if (p) {
++        nv_mock_lt.kzalloc_live++;
++        for (int i = 0; i < 16; i++) {
++            if (nv_mock_lt.pci_watch[i].in_use && nv_mock_lt.pci_watch[i].freed &&
++                nv_mock_lt.pci_watch[i].ptr == p)
++                nv_mock_lt.pci_watch[i].ptr = NULL;
++            if (nv_mock_lt.owner_watch[i].in_use && nv_mock_lt.owner_watch[i].freed &&
++                nv_mock_lt.owner_watch[i].ptr == p)
++                nv_mock_lt.owner_watch[i].ptr = NULL;
++        }
++    }
++    return p;
++}
++static inline void kfree(const void *p)
++{
++    if (!p)
++        return;
++    for (int i = 0; i < 16; i++) {
++        if (nv_mock_lt.pci_watch[i].in_use && nv_mock_lt.pci_watch[i].ptr == p) {
++            assert(!nv_mock_lt.pci_watch[i].freed);
++            nv_mock_lt.pci_watch[i].freed = true;
++            nv_mock_lt.pci_freed_count++;
++        }
++        if (nv_mock_lt.owner_watch[i].in_use && nv_mock_lt.owner_watch[i].ptr == p) {
++            assert(!nv_mock_lt.owner_watch[i].freed);
++            nv_mock_lt.owner_watch[i].freed = true;
++            nv_mock_lt.owner_freed_count++;
++        }
++    }
++    nv_mock_lt.kzalloc_live--;
++    free((void *)p);
++}
+ static inline char *kasprintf(int gfp, const char *fmt, ...)
+ {
+     (void)gfp;
+     (void)fmt;
+     char *s = (char *)malloc(16);
+-    if (s)
++    if (s) {
+         memcpy(s, "mock", 5);
++        nv_mock_lt.kzalloc_live++;
++    }
+     return s;
+ }
+ 
+@@ -153,6 +248,14 @@ extern void nv_mock_on_mutex_unlock(struct mutex *m);
+ static inline void mutex_init(struct mutex *m) { m->held = 0; m->lock_id = 0; }
+ static inline void mutex_lock(struct mutex *m) { assert(!m->held); nv_mock_on_mutex_lock(m); m->held = 1; }
+ static inline int mutex_lock_interruptible(struct mutex *m) { mutex_lock(m); return 0; }
++static inline int mutex_trylock(struct mutex *m)
++{
++    if (m->held)
++        return 0;
++    nv_mock_on_mutex_lock(m);
++    m->held = 1;
++    return 1;
++}
+ static inline void mutex_unlock(struct mutex *m) { assert(m->held); m->held = 0; nv_mock_on_mutex_unlock(m); }
+ 
+ typedef struct { int held; } spinlock_t;
+@@ -184,8 +287,20 @@ static inline void kref_put(struct kref *k, void (*rel)(struct kref *))
+ #define module_param(n, t, p)
+ #define module_param_named(n, v, t, p)
+ #define MODULE_PARM_DESC(n, d)
+-static inline bool try_module_get(void *m) { (void)m; return true; }
+-static inline void module_put(void *m) { (void)m; }
++static inline bool try_module_get(void *m)
++{
++    (void)m;
++    if (nv_mock_lt.module_dying)
++        return false;
++    nv_mock_lt.module_refs++;
++    return true;
++}
++static inline void module_put(void *m)
++{
++    (void)m;
++    assert(nv_mock_lt.module_refs > 0);
++    nv_mock_lt.module_refs--;
++}
+ static inline void nv_mock_pr_log(const char *fmt, ...) { (void)fmt; }
+ #define pr_info(fmt, ...) nv_mock_pr_log((fmt), ##__VA_ARGS__)
+ #define pr_err(fmt, ...) nv_mock_pr_log((fmt), ##__VA_ARGS__)
+@@ -292,6 +407,8 @@ static inline int dma_set_mask(struct device *d, u64 m)
+ #define PCI_EXP_LNKSTA_NLW 0x03f0
+ #define PCI_EXP_DEVCAP 0x04
+ #define PCI_EXP_DEVCAP_FLR (1 << 28)
++#define PCI_EXP_DEVSTA 10
++#define PCI_EXP_DEVSTA_TRPND 0x0020
+ #define PCI_EXP_TYPE_ENDPOINT 0x0
+ #define PCI_EXP_TYPE_ROOT_PORT 0x4
+ #define PCI_EXP_TYPE_UPSTREAM 0x5
+@@ -328,7 +445,11 @@ struct pci_dev;
+ struct pci_bus {
+     unsigned char number;
+     int domain;
++    struct pci_dev *self;
+     struct list_head devices;
++    struct list_head children;
++    int bus_resets;
++    int reset_fail_rc;
+ };
+ struct pci_host_bridge { bool preserve_config; };
+ struct pci_driver;
+@@ -367,10 +488,15 @@ struct pci_dev {
+     int dev_refs;
+     struct resource resource[6];
+     u16 cfg_cmd;
++    u16 cfg_devsta;
++    bool trpnd_clear_on_wait;
++    int trpnd_wait_calls;
+     u32 cfg_bar1_lo;
+     u32 cfg_bar1_hi;
+     u32 cfg_bar5;
+     int bar5_releases;
++    void *bar0_backing;
++    int region0_held;
+ };
+ 
+ struct pci_device_id { u32 vendor, device, subvendor, subdevice, class, class_mask; };
+@@ -419,11 +545,33 @@ static inline int pcie_capability_read_dword(struct pci_dev *p, int pos, u32 *v)
+ }
+ static inline int pcie_capability_read_word(struct pci_dev *p, int pos, u16 *v)
+ {
+-    (void)p;
+-    (void)pos;
++    if (p && pos == PCI_EXP_DEVSTA) {
++        *v = p->cfg_devsta;
++        return 0;
++    }
+     *v = 0;
+     return 0;
+ }
++extern void nv_mock_on_trpnd_wait(struct pci_dev *p);
++static inline bool pci_wait_for_pending_transaction(struct pci_dev *p)
++{
++    if (!p)
++        return true;
++    nv_mock_on_trpnd_wait(p);
++    p->trpnd_wait_calls++;
++    if (p->trpnd_clear_on_wait)
++        p->cfg_devsta &= (u16)~PCI_EXP_DEVSTA_TRPND;
++    return !(p->cfg_devsta & PCI_EXP_DEVSTA_TRPND);
++}
++static inline int pci_reset_bus(struct pci_dev *p)
++{
++    if (!p || !p->bus || !p->bus->self)
++        return -ENOTTY;
++    if (p->bus->reset_fail_rc)
++        return p->bus->reset_fail_rc;
++    p->bus->bus_resets++;
++    return 0;
++}
+ static inline unsigned long pci_rebar_get_possible_sizes(struct pci_dev *p, int b)
+ {
+     (void)p;
+@@ -496,17 +644,23 @@ static inline void pci_disable_device(struct pci_dev *p)
+ }
+ static inline int pci_request_region(struct pci_dev *p, int b, const char *n)
+ {
+-    (void)p;
+-    (void)b;
+     (void)n;
++    if (p && b == 0) {
++        assert(!p->region0_held);
++        p->region0_held = 1;
++    }
+     return 0;
+ }
+-static inline void pci_release_region(struct pci_dev *p, int b) { (void)p; (void)b; }
++static inline void pci_release_region(struct pci_dev *p, int b)
++{
++    if (p && b == 0 && p->region0_held)
++        p->region0_held = 0;
++}
+ static inline void __iomem *pci_iomap(struct pci_dev *p, int b, unsigned long l)
+ {
+-    (void)p;
+-    (void)b;
+     (void)l;
++    if (p && b == 0)
++        return p->bar0_backing;
+     return NULL;
+ }
+ static inline void __iomem *pci_iomap_range(struct pci_dev *p, int b, unsigned long o, unsigned long l)
+@@ -616,9 +770,10 @@ struct workqueue_struct { int x; };
+ #define to_delayed_work(w) container_of(w, struct delayed_work, work)
+ static inline struct workqueue_struct *alloc_ordered_workqueue(const char *n, unsigned int f)
+ {
++    static struct workqueue_struct mock_wq = { 1 };
+     (void)n;
+     (void)f;
+-    return NULL;
++    return &mock_wq;
+ }
+ static inline void destroy_workqueue(struct workqueue_struct *q) { (void)q; }
+ static inline bool queue_delayed_work(struct workqueue_struct *q, struct delayed_work *w, unsigned long d)
+@@ -630,27 +785,47 @@ static inline bool queue_delayed_work(struct workqueue_struct *q, struct delayed
+ }
+ static inline unsigned long msecs_to_jiffies(unsigned int m) { return m; }
+ 
++struct task_struct {
++    int (*fn)(void *);
++    void *data;
++    int refs;
++    bool woken;
++    bool exited;
++    bool stopped_joined;
++    int exit_code;
++};
++
++static inline void nv_mock_task_finish(struct task_struct *t)
++{
++    assert(t && !t->exited && t->refs > 0);
++    t->exit_code = t->fn(t->data);
++    t->exited = true;
++    /* Mirrors do_exit(): drops the kthread's own execution ref. Without a prior
++     * get_task_struct(t), t->refs hits 0 here and frees t before kthread_stop! */
++    if (--t->refs == 0) {
++        nv_mock_lt.live_tasks--;
++        nv_mock_lt.tasks_freed++;
++        free(t);
++    }
++}
++
+ struct completion {
+     int done;
+-    int (*kthread_fn)(void *);
+-    void *kthread_data;
++    struct task_struct *parked_task;
+ };
+ static inline void init_completion(struct completion *c)
+ {
+     c->done = 0;
+-    c->kthread_fn = NULL;
+-    c->kthread_data = NULL;
++    c->parked_task = NULL;
+ }
+ static inline void reinit_completion(struct completion *c) { c->done = 0; }
+ static inline void complete(struct completion *c) { c->done = 1; }
+ static inline void wait_for_completion(struct completion *c)
+ {
+-    if (!c->done && c->kthread_fn) {
+-        int (*fn)(void *) = c->kthread_fn;
+-        void *data = c->kthread_data;
+-        c->kthread_fn = NULL;
+-        c->kthread_data = NULL;
+-        (void)fn(data);
++    if (!c->done && c->parked_task) {
++        struct task_struct *t = c->parked_task;
++        c->parked_task = NULL;
++        nv_mock_task_finish(t);
+     }
+ }
+ static inline unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t)
+@@ -659,9 +834,64 @@ static inline unsigned long wait_for_completion_timeout(struct completion *c, un
+     return t;
+ }
+ 
+-struct task_struct { int x; };
+-extern struct task_struct *nv_mock_kthread_run(int (*fn)(void *), void *data);
+-#define kthread_run(fn, data, fmt, ...) nv_mock_kthread_run((fn), (data))
++static inline struct task_struct *nv_mock_kthread_create(int (*fn)(void *), void *data)
++{
++    struct task_struct *t;
++    if (nv_mock_lt.kthread_create_fail_err)
++        return (struct task_struct *)ERR_PTR(nv_mock_lt.kthread_create_fail_err);
++    t = (struct task_struct *)calloc(1, sizeof(*t));
++    assert(t != NULL);
++    t->fn = fn;
++    t->data = data;
++    t->refs = 1;
++    nv_mock_lt.kthreads_created++;
++    nv_mock_lt.live_tasks++;
++    return t;
++}
++#define kthread_create(fn, data, fmt, ...) nv_mock_kthread_create((fn), (data))
++
++static inline struct task_struct *get_task_struct(struct task_struct *t)
++{
++    assert(t && !IS_ERR(t) && t->refs > 0);
++    t->refs++;
++    nv_mock_lt.caller_task_refs++;
++    return t;
++}
++static inline void put_task_struct(struct task_struct *t)
++{
++    assert(t && !IS_ERR(t) && t->refs > 0 && nv_mock_lt.caller_task_refs > 0);
++    nv_mock_lt.caller_task_refs--;
++    if (--t->refs == 0) {
++        assert(t->exited);
++        nv_mock_lt.live_tasks--;
++        nv_mock_lt.tasks_freed++;
++        free(t);
++    }
++}
++static inline int wake_up_process(struct task_struct *t)
++{
++    assert(t && !IS_ERR(t) && !t->woken && t->refs > 0);
++    t->woken = true;
++    nv_mock_lt.kthread_wakes++;
++    if (nv_mock_lt.on_wake)
++        nv_mock_lt.on_wake(t);
++    return 1;
++}
++static inline int kthread_stop(struct task_struct *t)
++{
++    assert(t && !IS_ERR(t) && t->woken && !t->stopped_joined && t->refs > 0);
++    if (!t->exited)
++        nv_mock_task_finish(t);
++    assert(t->exited);
++    t->stopped_joined = true;
++    nv_mock_lt.kthread_stops++;
++    return t->exit_code;
++}
++#define kthread_run(fn, data, fmt, ...) ({ \
++    struct task_struct *__k = kthread_create((fn), (data), (fmt), ##__VA_ARGS__); \
++    if (!IS_ERR(__k)) wake_up_process(__k); \
++    __k; \
++})
+ 
+ typedef struct { int x; } wait_queue_head_t;
+ #define DECLARE_WAIT_QUEUE_HEAD(n) wait_queue_head_t n = {0}
+@@ -796,6 +1026,10 @@ static inline int list_empty(const struct list_head *head)
+ {
+     return head->next == head;
+ }
++static inline int list_is_singular(const struct list_head *head)
++{
++    return head->next && !list_empty(head) && (head->next == head->prev);
++}
+ #define list_first_entry(ptr, type, member) container_of((ptr)->next, type, member)
+ #define list_last_entry(ptr, type, member) container_of((ptr)->prev, type, member)
+ static inline void list_move(struct list_head *list, struct list_head *head)
+@@ -886,12 +1120,15 @@ typedef unsigned long vm_flags_t;
+ typedef unsigned long pgprot_t;
+ typedef unsigned int vm_fault_t;
+ #define VM_FAULT_SIGBUS 0x0002
++#define VM_READ       0x0001UL
+ #define VM_WRITE      0x0002UL
+ #define VM_SHARED     0x0008UL
+ #define VM_MAYWRITE   0x0020UL
+ #define VM_IO         0x00004000UL
+ #define VM_PFNMAP     0x00000400UL
++#define VM_MIXEDMAP   0x10000000UL
+ #define VM_DONTEXPAND 0x00040000UL
++#define VM_DONTCOPY   0x00020000UL
+ #define VM_DONTDUMP   0x04000000UL
+ #define PAGE_KERNEL   0x1UL
+ 
+@@ -909,6 +1146,7 @@ struct vm_area_struct {
+     vm_flags_t vm_flags;
+     pgprot_t vm_page_prot;
+     const struct vm_operations_struct *vm_ops;
++    void *vm_private_data;
+     struct file *vm_file;
+     bool linked_in_i_mmap;
+ };
+@@ -995,4 +1233,102 @@ static inline struct pci_dev *pci_get_class(unsigned int cls, struct pci_dev *fr
+     return NULL;
+ }
+ 
++/* Additional shims for kernel-open/nvidia/uvm_node.c syntax & host testing */
++#ifndef EBADFD
++#define EBADFD 77
++#endif
++#define SZ_4K   4096UL
++#define SZ_64K  65536UL
++#define SZ_256K 262144UL
++#define IS_ALIGNED(x, a) (((x) & ((__typeof__(x))(a) - 1)) == 0)
++#define DECLARE_DELAYED_WORK(name, fn) struct delayed_work name = { { 0 } }
++static inline bool schedule_delayed_work(struct delayed_work *w, unsigned long d)
++{
++    (void)w; (void)d;
++    return true;
++}
++static inline bool cancel_delayed_work_sync(struct delayed_work *w)
++{
++    (void)w;
++    return false;
++}
++static inline void smp_wmb(void) {}
++static inline void dma_wmb(void) {}
++static inline u64 cpu_to_le64(u64 v) { return v; }
++#define dev_info_ratelimited(d, fmt, ...) nv_mock_dev_log((d), (fmt), ##__VA_ARGS__)
++#define dev_warn_ratelimited(d, fmt, ...) nv_mock_dev_log((d), (fmt), ##__VA_ARGS__)
++
++#define DMA_BIDIRECTIONAL 0
++static inline u64 dma_get_mask(struct device *d) { return d ? d->dma_mask_val : 0; }
++static inline void *dma_alloc_coherent(struct device *d, size_t sz, dma_addr_t *dma, int gfp)
++{
++    void *p = calloc(1, sz);
++    (void)d; (void)gfp;
++    if (dma) *dma = p ? 0x100000ULL : 0;
++    return p;
++}
++static inline void dma_free_coherent(struct device *d, size_t sz, void *cpu, dma_addr_t dma)
++{
++    (void)d; (void)sz; (void)dma;
++    free(cpu);
++}
++static inline dma_addr_t dma_map_page(struct device *d, struct page *p, size_t off, size_t sz, int dir)
++{
++    (void)d; (void)sz; (void)dir;
++    return (p ? p->phys : 0) + off;
++}
++static inline int dma_mapping_error(struct device *d, dma_addr_t addr) { (void)d; return addr == 0; }
++static inline bool dma_need_sync(struct device *d, dma_addr_t addr) { (void)d; (void)addr; return false; }
++static inline void dma_unmap_page(struct device *d, dma_addr_t addr, size_t sz, int dir)
++{
++    (void)d; (void)addr; (void)sz; (void)dir;
++}
++
++static inline struct page *alloc_pages(int gfp, unsigned int order)
++{
++    struct page *p = (struct page *)calloc(1, sizeof(*p));
++    (void)gfp;
++    if (p) {
++        p->addr = calloc(1UL << order, PAGE_SIZE);
++        p->phys = (u64)(uintptr_t)p->addr;
++    }
++    return p;
++}
++static inline void __free_pages(struct page *p, unsigned int order) { (void)order; __free_page(p); }
++static inline void free_page(unsigned long addr) { (void)addr; }
++static inline struct page *virt_to_page(const void *addr)
++{
++    static struct page mock_pg;
++    mock_pg.addr = (void *)addr;
++    mock_pg.phys = (u64)(uintptr_t)addr;
++    return &mock_pg;
++}
++static inline unsigned long page_to_pfn(const struct page *p) { return p ? (unsigned long)(p->phys >> PAGE_SHIFT) : 0; }
++static inline struct page *pfn_to_page(unsigned long pfn) { return virt_to_page((const void *)(uintptr_t)(pfn << PAGE_SHIFT)); }
++#define PHYS_PFN(phys) ((unsigned long)((phys) >> PAGE_SHIFT))
++#define PFN_PHYS(pfn)  ((u64)(pfn) << PAGE_SHIFT)
++static inline bool pfn_valid(unsigned long pfn) { return pfn != 0; }
++static inline void get_page(struct page *p) { (void)p; }
++static inline void put_page(struct page *p) { (void)p; }
++
++struct xarray { void *entry0; unsigned long idx0; bool used0; };
++static inline void xa_init(struct xarray *xa) { memset(xa, 0, sizeof(*xa)); }
++static inline void *xa_load(struct xarray *xa, unsigned long idx)
++{
++    return (xa && xa->used0 && xa->idx0 == idx) ? xa->entry0 : NULL;
++}
++static inline int xa_insert(struct xarray *xa, unsigned long idx, void *entry, int gfp)
++{
++    (void)gfp;
++    if (!xa || xa->used0) return -EBUSY;
++    xa->used0 = true;
++    xa->idx0 = idx;
++    xa->entry0 = entry;
++    return 0;
++}
++static inline void xa_destroy(struct xarray *xa) { if (xa) memset(xa, 0, sizeof(*xa)); }
++#define xa_for_each(xa, idx, entry) \
++    for ((idx) = (xa)->idx0, (entry) = (xa)->used0 ? (xa)->entry0 : NULL; \
++         (entry) != NULL; (entry) = NULL)
++
+ #endif /* NV_RS_AER_MOCK_H */
+diff --git a/tests/pci-aer/include/linux/sched.h b/tests/pci-aer/include/linux/sched.h
+new file mode 100644
+index 0000000..d009e4b
+--- /dev/null
++++ b/tests/pci-aer/include/linux/sched.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/nv_rs_aer_mock.h>
+diff --git a/tests/pci-aer/include/linux/sched/task.h b/tests/pci-aer/include/linux/sched/task.h
+new file mode 100644
+index 0000000..d009e4b
+--- /dev/null
++++ b/tests/pci-aer/include/linux/sched/task.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/nv_rs_aer_mock.h>
+diff --git a/tests/pci-aer/include/linux/xarray.h b/tests/pci-aer/include/linux/xarray.h
+new file mode 100644
+index 0000000..d009e4b
+--- /dev/null
++++ b/tests/pci-aer/include/linux/xarray.h
+@@ -0,0 +1,2 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#include <linux/nv_rs_aer_mock.h>
+diff --git a/tests/pci-aer/m10_aer_tests.c b/tests/pci-aer/m10_aer_tests.c
+index e78ddc7..abc4cb2 100644
+--- a/tests/pci-aer/m10_aer_tests.c
++++ b/tests/pci-aer/m10_aer_tests.c
+@@ -27,6 +27,7 @@ int nv_mock_last_sync_irq = 0;
+ void nv_mock_on_mutex_lock(struct mutex *m) { (void)m; }
+ void nv_mock_on_mutex_unlock(struct mutex *m) { (void)m; }
+ void nv_mock_on_sync_irq(unsigned int irq) { (void)irq; }
++struct file *nv_mock_fget(unsigned int fd) { (void)fd; return NULL; }
+ 
+ static int nv_mock_mark_removed_calls = 0;
+ static int nv_mock_pm_suspend_begin_calls = 0;
+@@ -38,6 +39,7 @@ static int nv_mock_pm_runtime_resume_calls = 0;
+ static struct {
+     struct pci_dev *pdev;
+     bool open_fds;
++    int active_io_vmas;
+     bool io_fenced;
+     int revoke_calls;
+     int unfence_calls;
+@@ -158,11 +160,50 @@ int nv_rs_gpu_set_probe_identity(void *s, u32 d, u32 b, u32 sl, u32 f, u32 fl)
+ void nv_rs_gpu_mark_removed(void *s) { (void)s; nv_mock_mark_removed_calls++; }
+ void nv_rs_gpu_retry_cleanup(void *s) { (void)s; }
+ 
++/* External Rust UVM symbols required to compile & link production uvm_node.c */
++size_t nv_rs_uvm_file_size(void) { return 64; }
++size_t nv_rs_uvm_file_align(void) { return 8; }
++int nv_rs_uvm_file_init(void *f) { (void)f; return 0; }
++int nv_rs_uvm_route_size(u32 c, size_t *s) { (void)c; *s = 0; return 1; }
++int nv_rs_uvm_route_status_offset(u32 c, size_t *o) { (void)c; *o = 0; return -ENOENT; }
++int nv_rs_uvm_file_ioctl(void *f, u32 c, u8 *b, size_t l, bool ms, void *mo)
++{
++    (void)f; (void)c; (void)b; (void)l; (void)ms; (void)mo;
++    return 0;
++}
++int nv_rs_uvm_file_mmap(void *f, void *v, u64 s, u64 e, u64 o, bool srw, bool sm)
++{
++    (void)f; (void)v; (void)s; (void)e; (void)o; (void)srw; (void)sm;
++    return 0;
++}
++void nv_rs_uvm_file_vma_closed(void *f, u64 s) { (void)f; (void)s; }
++void nv_rs_uvm_file_release(void *f) { (void)f; }
++void nv_rs_uvm_node_cleanup(void) {}
++u32 nv_rs_uvm_service_replayable_faults(u32 *pm, u32 *rp, u32 *cg, u64 *ci, u64 *cv)
++{
++    *pm = 0; *rp = 0; *cg = 0; *ci = 0; *cv = 0;
++    return 0;
++}
++bool nv_rs_uvm_retry_retirement(void) { return false; }
++void nv_rs_rmapi_node_lock(void) {}
++void nv_rs_rmapi_node_unlock(void) {}
++u32 nv_rs_rmapi_os_page_phys(u64 t, u64 i, u64 *a) { (void)t; (void)i; *a = 0; return 1; }
++void nv_rs_rmapi_log_uvm_backing(u64 t, u64 i) { (void)t; (void)i; }
++u32 nv_rs_rmapi_handle_rc_fault(u32 g, u64 ip, u64 va, u32 x) { (void)g; (void)ip; (void)va; (void)x; return 0; }
++
+ /* Include the actual production C sources */
+ #include "gpu_owner.c"
+ #include "pci_adapter.c"
+ #include "hwmon_adapter.c"
+ #include "pci_driver.c"
++#include "uvm_node.c"
++
++void nv_mock_on_trpnd_wait(struct pci_dev *p)
++{
++    (void)p;
++    /* pci_wait_for_pending_transaction sleeps (msleep): MUST NEVER run under nv_rs_aer_lock! */
++    assert(!nv_rs_aer_lock.held);
++}
+ 
+ void nv_rs_gpu_release_driver(void *s)
+ {
+@@ -175,16 +216,13 @@ void nv_rs_gpu_release_driver(void *s)
+     }
+ }
+ 
+-static struct task_struct nv_mock_dummy_task = { .x = 1 };
+-struct task_struct *nv_mock_kthread_run(int (*fn)(void *), void *data)
++static void mock_on_kthread_wake(struct task_struct *t)
+ {
+-    struct nv_rs_gpu_owner *owner = (struct nv_rs_gpu_owner *)data;
++    struct nv_rs_gpu_owner *owner = (struct nv_rs_gpu_owner *)t->data;
+     owner->runtime_parked = true;
+     owner->runtime_error = 0;
+     complete(&owner->runtime_ready);
+-    owner->runtime_stopped.kthread_fn = fn;
+-    owner->runtime_stopped.kthread_data = data;
+-    return &nv_mock_dummy_task;
++    owner->runtime_stopped.parked_task = t;
+ }
+ 
+ /* Verified outside nv_rs_aer_lock! Asserts lock hierarchy at runtime. */
+@@ -211,6 +249,16 @@ void nv_rs_rmapi_unfence_pci_io(struct pci_dev *pdev)
+     }
+ }
+ 
++bool nv_rs_rmapi_has_active_clients(struct pci_dev *pdev)
++{
++    int idx;
++    assert(!nv_rs_aer_lock.held);
++    idx = mock_rmapi_find(pdev);
++    if (idx < 0)
++        return false;
++    return nv_mock_rmapi[idx].open_fds || nv_mock_rmapi[idx].active_io_vmas > 0;
++}
++
+ static unsigned int total_checks = 0;
+ #define CHECK(expr) do { assert(expr); total_checks++; } while (0)
+ 
+@@ -228,6 +276,7 @@ static void init_bus(struct pci_bus *bus, int domain, unsigned char num)
+     bus->domain = domain;
+     bus->number = num;
+     INIT_LIST_HEAD(&bus->devices);
++    INIT_LIST_HEAD(&bus->children);
+ }
+ 
+ static void init_m10_die(struct pci_dev *dev, struct nv_rs_pci *lease,
+@@ -286,6 +335,8 @@ static void test_aer_idle_card_recovery_and_2card_isolation(void)
+     const char *c1_bdfs[4] = { "0000:4c:00.0", "0000:4d:00.0", "0000:4e:00.0", "0000:4f:00.0" };
+ 
+     mock_rmapi_reset();
++    nv_mock_lt_reset();
++    nv_mock_lt.on_wake = mock_on_kthread_wake;
+     nv_mock_sync_irq_calls = 0;
+ 
+     for (int i = 0; i < 4; i++) {
+@@ -317,6 +368,7 @@ static void test_aer_idle_card_recovery_and_2card_isolation(void)
+         u32 v = 0;
+         CHECK(nv_rs_pci_is_aer_fenced(&c0_lease[i]));
+         CHECK(!c0_dev[i].master);
++        CHECK(c0_dev[i].trpnd_wait_calls == 1 && c1_dev[i].trpnd_wait_calls == 0);
+         CHECK(nv_rs_pci_read32(&c0_lease[i], 0, &v) == -ENODEV);
+         CHECK(nv_rs_pci_read32_irq(&c0_lease[i], 0, &v) == -ENODEV);
+         CHECK(nv_rs_pci_bar1_config_address(&c0_lease[i], &bar1_addr) == -ENODEV);
+@@ -474,12 +526,17 @@ static void test_aer_failed_sibling_matrix(void)
+             dev[3].enable_fail_rc = -EIO;
+         }
+ 
++        int waits_before[4];
++        for (int i = 0; i < 4; i++)
++            waits_before[i] = dev[i].trpnd_wait_calls;
++
+         CHECK(nv_rs_aer_slot_reset(&dev[3]) == PCI_ERS_RESULT_DISCONNECT);
+ 
+-        /* Retroactive cleanup: Dies 0..2 MUST now have master==false, aer_fenced, removed! */
++        /* Retroactive cleanup: Dies 0..2 MUST now have master==false, TRPND drained, aer_fenced, removed! */
+         for (int i = 0; i < 4; i++) {
+             u32 v = 0;
+             CHECK(!dev[i].master);
++            CHECK(dev[i].trpnd_wait_calls == waits_before[i] + 1);
+             CHECK(nv_rs_pci_is_aer_fenced(&lease[i]));
+             CHECK(lease[i].removed);
+             nv_rs_aer_resume(&dev[i]);
+@@ -754,6 +811,8 @@ static void test_single_die_non_aer_wedge_fence_148a29c(void)
+     u32 val = 0;
+ 
+     mock_rmapi_reset();
++    nv_mock_lt_reset();
++    nv_mock_lt.on_wake = mock_on_kthread_wake;
+     nv_mock_sync_irq_calls = 0;
+     nv_mock_last_sync_irq = 0;
+     nv_mock_stop_runtime_calls = 0;
+@@ -842,27 +901,180 @@ static void test_single_die_non_aer_wedge_fence_148a29c(void)
+         CHECK(ri >= 0 && !nv_mock_rmapi[ri].io_fenced && nv_mock_rmapi[ri].revoke_calls == 0);
+     }
+ 
+-    /* 3. Drop remaining refs on lease0 -> nv_rs_pci_release MUST NOT write m10_saved_pmc! */
++    /* 3. Drop owner/UVM refs on lease0 -> gpu_owner's runtime pin retains +1 ref on
++     * lease0 and +1 ref on THIS_MODULE, and BAR0+0x200 is untouched! */
++    int w0 = nv_mock_watch_pci(lease0);
+     nv_rs_pci_put(lease0);
+     nv_rs_pci_put(lease0);
++    CHECK(!nv_mock_lt.pci_watch[w0].freed && lease0->refs.c == 1);
++    CHECK(nv_mock_lt.module_refs == 4);
+     CHECK(bar0[0][0x200 / 4] == 0xbad0fb6du);
+ 
+     /* Control check on healthy Sibling Die 3: clean runtime_stop (rc == 0) during
+-     * nv_rs_remove MUST NOT wedge-fence Die 3 and MUST restore m10_saved_pmc on release! */
++     * nv_rs_remove MUST NOT wedge-fence Die 3, releases runtime pins, and restores
++     * m10_saved_pmc on final nv_rs_pci_release! */
++    int w3 = nv_mock_watch_pci(lease3);
+     nv_rs_remove(&dev[3]);
+     CHECK(nv_mock_stop_runtime_calls == 2);
+     CHECK(!nv_rs_gpu_owner_runtime_stop_failed(&owner[3]));
+     CHECK(!nv_rs_pci_is_aer_fenced(lease3));
++    CHECK(nv_mock_lt.module_refs == 3);
+     nv_rs_pci_put(lease3);
++    CHECK(nv_mock_lt.pci_watch[w3].freed);
+     CHECK(bar0[3][0x200 / 4] == 0xd0012020u);
+ 
+     for (int i = 1; i < 3; i++) {
+         CHECK(nv_rs_gpu_owner_runtime_stop(&owner[i]) == 0);
+         nv_rs_bound_unregister(&dev[i]);
+     }
++    /* Only wedged Die 0 retains its +1 THIS_MODULE ref; all 4 task_structs exited & freed */
++    CHECK(nv_mock_lt.module_refs == 1);
++    CHECK(nv_mock_lt.caller_task_refs == 0 && nv_mock_lt.live_tasks == 0);
+     runtime_engines = false;
+ }
+ 
++static void test_trpnd_uvm_stopped_and_single_die_bus_reset(void)
++{
++    struct pci_dev root = { .dev = { .init_name = "0000:40:02.0" }, .pcie_type = PCI_EXP_TYPE_ROOT_PORT };
++    struct pci_dev pex_up = { .dev = { .init_name = "0000:42:00.0" }, .pcie_type = PCI_EXP_TYPE_UPSTREAM, .upstream = &root };
++    struct pci_dev pex_ds[4], dev[4];
++    struct pci_bus bus[4];
++    struct nv_rs_pci lease[4];
++    struct nv_rs_gpu_owner owner[4];
++    u32 bar0[4][256];
++    const char *bdfs[4] = { "0000:44:00.0", "0000:45:00.0", "0000:46:00.0", "0000:47:00.0" };
++    struct maxwell_uvm_owner uvm_owner;
++    u16 cmd = 0;
++
++    mock_rmapi_reset();
++    nv_mock_lt_reset();
++    nv_mock_lt.on_wake = mock_on_kthread_wake;
++    memset(bar0, 0, sizeof(bar0));
++    memset(nv_mock_stop_runtime_rc_by_idx, 0, sizeof(nv_mock_stop_runtime_rc_by_idx));
++
++    for (int i = 0; i < 4; i++) {
++        memset(&pex_ds[i], 0, sizeof(pex_ds[i]));
++        pex_ds[i].pcie_type = PCI_EXP_TYPE_DOWNSTREAM;
++        pex_ds[i].upstream = &pex_up;
++        init_bus(&bus[i], 0, (unsigned char)(0x44 + i));
++        bus[i].self = &pex_ds[i];
++        pex_ds[i].subordinate = &bus[i];
++        init_m10_die(&dev[i], &lease[i], &owner[i], bar0[i], bdfs[i], &pex_ds[i], 300 + i, 0x1173d0a2u);
++        dev[i].bus = &bus[i];
++        list_add_tail(&dev[i].bus_list, &bus[i].devices);
++        owner[i].key.index = (u32)i;
++        mutex_init(&owner[i].operation);
++        mutex_init(&owner[i].runtime_lock);
++        mock_rmapi_track(&dev[i], false);
++        nv_rs_bound_register(&dev[i], &lease[i], &owner[i]);
++    }
++
++    /* 1. Production uvm_node.c::nv_rs_uvm_maxwell_stopped() truth table (TRPND + Gap 3 0xffff) */
++    memset(&uvm_owner, 0, sizeof(uvm_owner));
++    uvm_owner.pci = &lease[0];
++    uvm_owner.device = &dev[0].dev;
++
++    /* Live GPU -> false */
++    CHECK(!nv_rs_uvm_maxwell_stopped(&uvm_owner));
++
++    /* Set TRPND=1 on Die 0, do NOT auto-clear on first wait -> fence clears BME & calls TRPND wait unlocked */
++    dev[0].cfg_devsta = PCI_EXP_DEVSTA_TRPND;
++    dev[0].trpnd_clear_on_wait = false;
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[0]) == -EBUSY); /* unfenced -> refused */
++
++    nv_rs_pci_fence_wedged_single(&dev[0]);
++    CHECK(dev[0].trpnd_wait_calls == 1);
++    for (int i = 1; i < 4; i++)
++        CHECK(dev[i].trpnd_wait_calls == 0);
++
++    /* BME == 0, removed == true, BUT PCI_EXP_DEVSTA_TRPND == 1 -> MUST return FALSE! */
++    CHECK(!nv_rs_uvm_maxwell_stopped(&uvm_owner));
++    /* Stuck TRPND also blocks isolated bus reset with -EBUSY! */
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[0]) == -EBUSY && bus[0].bus_resets == 0);
++
++    /* Once in-flight GEQUAL / 0x100c10 TLP completes (TRPND -> 0), uvm_maxwell_stopped -> TRUE! */
++    dev[0].cfg_devsta = 0;
++    CHECK(nv_rs_uvm_maxwell_stopped(&uvm_owner));
++
++    /* Gap 3: PCI_COMMAND == 0xffff (link-down / D3cold, even with bit 2 == 1 in 0xffff) -> TRUE! */
++    dev[0].cfg_cmd = 0xffffu;
++    dev[0].cfg_devsta = PCI_EXP_DEVSTA_TRPND;
++    CHECK(nv_rs_uvm_maxwell_stopped(&uvm_owner));
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[0]) == -EBUSY); /* unreachable config -> -EBUSY */
++    dev[0].cfg_cmd = PCI_COMMAND_MEMORY;
++    dev[0].cfg_devsta = 0;
++
++    /* 2. Per-die PEX8747 Downstream-Port pci_reset_bus guard (active clients, success, & topology) */
++    int r0 = mock_rmapi_find(&dev[0]);
++    nv_mock_rmapi[r0].active_io_vmas = 1;
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[0]) == -EBUSY && bus[0].bus_resets == 0);
++    nv_mock_rmapi[r0].active_io_vmas = 0;
++    nv_mock_rmapi[r0].open_fds = true;
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[0]) == -EBUSY && bus[0].bus_resets == 0);
++    nv_mock_rmapi[r0].open_fds = false;
++
++    /* Isolated PEX8747 Downstream Port with 0 clients & TRPND == 0 -> resets ONLY bus[0]! */
++    dev[0].cfg_cmd = PCI_COMMAND_IO | PCI_COMMAND_MEMORY;
++    CHECK(nv_rs_m10_can_reset_single_die_bus(&dev[0]));
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[0]) == 0);
++    CHECK(bus[0].bus_resets == 1 && dev[0].restored_cnt == 1);
++    CHECK(pci_read_config_word(&dev[0], PCI_COMMAND, &cmd) == 0 &&
++          !(cmd & PCI_COMMAND_MASTER) && !(cmd & PCI_COMMAND_IO));
++    for (int i = 1; i < 4; i++) {
++        CHECK(bus[i].bus_resets == 0 && dev[i].master && !nv_rs_pci_is_aer_fenced(&lease[i]));
++    }
++
++    /* Opt-in m10_reset_wedged_on_remove=1 inside nv_rs_remove(&dev[1]) on refused runtime_stop */
++    runtime_engines = true;
++    m10_reset_wedged_on_remove = true;
++    CHECK(nv_rs_gpu_owner_runtime_start(&owner[1]) == 0);
++    nv_mock_stop_runtime_rc_by_idx[1] = -EBUSY;
++    dev[1].cfg_devsta = PCI_EXP_DEVSTA_TRPND;
++    dev[1].trpnd_clear_on_wait = true; /* drains during nv_rs_pci_fence_wedged_single */
++    nv_rs_remove(&dev[1]);
++    CHECK(dev[1].trpnd_wait_calls == 1 && (dev[1].cfg_devsta & PCI_EXP_DEVSTA_TRPND) == 0);
++    CHECK(bus[1].bus_resets == 1 && bus[2].bus_resets == 0 && bus[3].bus_resets == 0);
++    m10_reset_wedged_on_remove = false;
++    runtime_engines = false;
++
++    /* 3. Negative topology checks: Root Port (VFIO), Upstream Port, shared 2-dev bus, child bus, V100 */
++    bus[2].self = &root; /* PCI_EXP_TYPE_ROOT_PORT */
++    nv_rs_pci_fence_wedged_single(&dev[2]);
++    CHECK(!nv_rs_m10_can_reset_single_die_bus(&dev[2]));
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[2]) == -EXDEV && bus[2].bus_resets == 0);
++
++    bus[2].self = &pex_up; /* PCI_EXP_TYPE_UPSTREAM */
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[2]) == -EXDEV && bus[2].bus_resets == 0);
++    bus[2].self = &pex_ds[2];
++
++    /* Second device sharing bus[2] -> !list_is_singular -> -EXDEV */
++    struct pci_dev extra_fn = { .dev = { .init_name = "0000:46:00.1" } };
++    list_add_tail(&extra_fn.bus_list, &bus[2].devices);
++    CHECK(!nv_rs_m10_can_reset_single_die_bus(&dev[2]));
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[2]) == -EXDEV && bus[2].bus_resets == 0);
++    list_del(&extra_fn.bus_list);
++
++    /* Non-empty bus[2].children -> -EXDEV */
++    struct list_head dummy_child;
++    list_add_tail(&dummy_child, &bus[2].children);
++    CHECK(!nv_rs_m10_can_reset_single_die_bus(&dev[2]));
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[2]) == -EXDEV && bus[2].bus_resets == 0);
++    list_del(&dummy_child);
++
++    /* Non-M10 device (V100 0x1db5) -> -EXDEV */
++    dev[2].device = 0x1db5;
++    CHECK(!nv_rs_m10_can_reset_single_die_bus(&dev[2]));
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[2]) == -EXDEV && bus[2].bus_resets == 0);
++    dev[2].device = 0x13bd;
++
++    /* Restore valid isolated topology -> now succeeds on bus[2], leaving bus[3] untouched! */
++    CHECK(nv_rs_m10_try_reset_wedged_die_bus(&dev[2]) == 0 && bus[2].bus_resets == 1 && bus[3].bus_resets == 0);
++
++    nv_rs_bound_unregister(&dev[0]);
++    nv_rs_bound_unregister(&dev[2]);
++    nv_rs_bound_unregister(&dev[3]);
++}
++
+ int main(void)
+ {
+     test_aer_idle_card_recovery_and_2card_isolation();
+@@ -872,6 +1084,7 @@ int main(void)
+     test_probe_foreign_sibling_detection_and_vfio_fallback();
+     test_phase2_bar5_board_gating_and_hwmon();
+     test_single_die_non_aer_wedge_fence_148a29c();
++    test_trpnd_uvm_stopped_and_single_die_bus_reset();
+     printf("{\"m10_aer_and_phase2_checks\":%u,\"physical_device_access\":false}\n", total_checks);
+     return 0;
+ }
+diff --git a/tests/pci-aer/owner_lifetime_tests.c b/tests/pci-aer/owner_lifetime_tests.c
+new file mode 100644
+index 0000000..f4b9f42
+--- /dev/null
++++ b/tests/pci-aer/owner_lifetime_tests.c
+@@ -0,0 +1,604 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Isolated offline verification of the defensive (THIS_MODULE, nv_rs_pci, task_struct)
++ * runtime ownership invariant in kernel-open/nvidia/gpu_owner.c coupled end-to-end
++ * with real production pci_driver.c, pci_adapter.c, hwmon_adapter.c, and rmapi_node.c.
++ *
++ * Performs zero physical hardware access, zero forced unloads, and zero Rust edits.
++ *
++ * Scenarios verified with exact lifetime counter snapshots at each transition:
++ *   1a. Normal removal (RMAPI reader registered):
++ *       module_refs: 0 -> 1 -> 0 -> 0 | task_refs: 0 -> 1 -> 0 (kthread_stops=1)
++ *       pci_refs:    3 -> 4 -> 3 -> 0 | pci_freed=1, owner_freed=1, m10_saved_pmc restored
++ *   1b. Normal removal (non-RMAPI):
++ *       module_refs: 0 -> 1 -> 0 -> 0 | task_refs: 0 -> 1 -> 0 (kthread_stops=1)
++ *       pci_refs:    2 -> 3 -> 2 -> 0 | pci_freed=1, owner_freed=1, m10_saved_pmc restored
++ *   2a. Synchronous stop refusal (-EBUSY) WITH RMAPI reader across 4-die PEX8747 M10:
++ *       kthread_stops=1, task_refs=0, owner_freed=1, single-die fence (PCI_COMMAND_MASTER=0,
++ *       aer_fenced=true, m10_saved_pmc skipped), siblings 1..3 stay live & cleanly removable
++ *       to 0 refs, while wedged Die 0 permanently retains module_refs=1 & pci_refs=2
++ *       (+1 gpu_owner runtime pin + +1 rmapi_node->retained; pci_freed=0).
++ *   2b. Synchronous stop refusal (-EIO) WITHOUT RMAPI reader (/dev/nvidia-rs-<bdf> path):
++ *       kthread_stops=1, task_refs=0, owner_freed=1, single-die fence, while wedged Die 0
++ *       permanently retains module_refs=1 & pci_refs=1 (+1 gpu_owner runtime pin; pci_freed=0),
++ *       eliminating the Subcase 2b raw eng.pci UAF.
++ *   3.  Pre-park startup failure, try_module_get failure, kthread_create failure, and
++ *       idempotent repeat nv_rs_gpu_owner_runtime_stop() calls (0 leaked refs or double-stops).
++ */
++#include <linux/nv_rs_aer_mock.h>
++#include "gpu_bridge.h"
++#include "gpu_owner.h"
++#include "rmapi_node.h"
++
++bool nv_mock_hypervisor = false;
++int nv_mock_sync_irq_calls = 0;
++int nv_mock_last_sync_irq = 0;
++
++static struct pid mock_tgid = { .nr = 4242, .refs = 1 };
++static struct cred mock_cred = { .uid = 0 };
++static struct files_struct mock_files = { 0 };
++struct task_struct_cur nv_mock_current = {
++    .files = &mock_files,
++    .tgid = &mock_tgid,
++    .cred = &mock_cred,
++};
++
++void nv_mock_on_mutex_lock(struct mutex *m) { (void)m; }
++void nv_mock_on_mutex_unlock(struct mutex *m) { (void)m; }
++void nv_mock_on_sync_irq(unsigned int irq) { (void)irq; }
++extern void nv_mock_check_trpnd_unlocked(void);
++void nv_mock_on_trpnd_wait(struct pci_dev *p) { (void)p; nv_mock_check_trpnd_unlocked(); }
++struct file *nv_mock_fget(unsigned int fd) { (void)fd; return NULL; }
++int nv_mock_remap_pfn_range(struct vm_area_struct *vma, unsigned long addr,
++                            unsigned long pfn, unsigned long size, pgprot_t prot)
++{
++    (void)vma; (void)addr; (void)pfn; (void)size; (void)prot;
++    return 0;
++}
++void nv_mock_zap_vma_ptes(struct vm_area_struct *vma, unsigned long addr, unsigned long size)
++{
++    (void)vma; (void)addr; (void)size;
++}
++void nv_mock_unmap_mapping_range(struct address_space *mapping, s64 holebegin, s64 holelen, int even_cows)
++{
++    (void)mapping; (void)holebegin; (void)holelen; (void)even_cows;
++}
++
++/* Mock KernelGpu storage header modeling Rust KernelGpu's destroy_owner callback */
++struct mock_kernel_gpu_state {
++    void *owner;
++    void (*destroy)(void *);
++    u32 slot_idx;
++};
++
++static u32 mock_next_reg_key = 0;
++static int mock_stop_rc_by_key[16];
++static bool mock_fail_pre_park = false;
++static int mock_pre_park_err = -EIO;
++
++u64 nv_rs_m10_video_end(void) { return 0x1fb8b0000ULL; }
++bool nv_rs_pci_admitted(u8 c, u32 s, u16 v, u16 d, u16 sv, u16 sd)
++{
++    (void)c; (void)s; (void)v; (void)d; (void)sv; (void)sd;
++    return true;
++}
++int nv_rs_gpu_pm_suspend_begin(void *s, u32 a, bool r, u32 *g) { (void)s; (void)a; (void)r; (void)g; return 0; }
++void nv_rs_gpu_pm_suspend_rollback(void *s) { (void)s; }
++int nv_rs_gpu_pm_resume_begin(void *s, u32 *f, u32 *g) { (void)s; (void)f; (void)g; return 0; }
++void nv_rs_gpu_pm_resume_finish(void *s) { (void)s; }
++int nv_rs_gpu_pm_runtime_suspend(void *s, bool r) { (void)s; (void)r; return 0; }
++int nv_rs_gpu_pm_runtime_resume(void *s, u32 *f) { (void)s; (void)f; return 0; }
++int nv_rs_gpu_pm_verify_alive(void *s) { (void)s; return 0; }
++void nv_rs_modeset_notify_suspend(u32 g) { (void)g; }
++void nv_rs_modeset_notify_resume(u32 g) { (void)g; }
++
++size_t nv_rs_gpu_state_size(void) { return sizeof(struct mock_kernel_gpu_state); }
++size_t nv_rs_gpu_state_align(void) { return 8; }
++int nv_rs_gpu_prepare_owned(struct nv_rs_pci *p, const struct nv_rs_probe_info *i,
++                            void *s, void *o, void (*d)(void *), void (*r)(void *),
++                            int (*l)(void *), void (*u)(void *))
++{
++    struct mock_kernel_gpu_state *st = (struct mock_kernel_gpu_state *)s;
++    (void)p; (void)i; (void)r; (void)l; (void)u;
++    st->owner = o;
++    st->destroy = d;
++    return 0;
++}
++int nv_rs_gpu_set_probe_identity(void *s, u32 d, u32 b, u32 sl, u32 f, u32 fl)
++{
++    (void)s; (void)d; (void)b; (void)sl; (void)f; (void)fl;
++    return 0;
++}
++int nv_rs_gpu_registry_publish(void *s, struct nv_rs_pci *p, struct nv_rs_gpu_key *k)
++{
++    struct mock_kernel_gpu_state *st = (struct mock_kernel_gpu_state *)s;
++    (void)p;
++    st->slot_idx = mock_next_reg_key++;
++    k->index = st->slot_idx;
++    k->reserved = 0;
++    k->generation = 1;
++    return 0;
++}
++int nv_rs_gpu_registry_retire(void *s, const struct nv_rs_gpu_key *k)
++{
++    (void)s; (void)k;
++    return 0;
++}
++int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *k)
++{
++    if (mock_fail_pre_park)
++        return mock_pre_park_err;
++    if (k && k->index < 16)
++        return mock_stop_rc_by_key[k->index];
++    return 0;
++}
++void nv_rs_gpu_mark_removed(void *s) { (void)s; }
++void nv_rs_gpu_release_driver(void *s)
++{
++    struct mock_kernel_gpu_state *st = (struct mock_kernel_gpu_state *)s;
++    if (st && st->destroy)
++        st->destroy(st->owner);
++}
++void nv_rs_gpu_retry_cleanup(void *s) { (void)s; }
++
++/* Include ALL ACTUAL PRODUCTION C SOURCES */
++#include "gpu_owner.c"
++#include "pci_adapter.c"
++#include "hwmon_adapter.c"
++#include "rmapi_node.c"
++#define nv_rs_rmapi_release nv_rs_pci_drv_rmapi_release
++#include "pci_driver.c"
++#undef nv_rs_rmapi_release
++
++void nv_mock_check_trpnd_unlocked(void)
++{
++    assert(!nv_rs_aer_lock.held && !nv_rs_rmapi_lock.held);
++}
++
++/* Rust RMAPI state stubs matching rmapi_node.c exact extern prototypes */
++static int mock_next_minor = 0;
++static struct { u32 domain; u8 bus; u8 slot; bool live; } mock_rmapi_gpus[32];
++size_t nv_rs_rmapi_state_size(void) { return 64; }
++size_t nv_rs_rmapi_state_align(void) { return 8; }
++int nv_rs_rmapi_init(void *state)
++{
++    (void)state;
++    memset(mock_rmapi_gpus, 0, sizeof(mock_rmapi_gpus));
++    mock_next_minor = 0;
++    return 0;
++}
++int nv_rs_rmapi_gpu_add(void *state, const struct nv_rs_rmapi_gpu *gpu)
++{
++    int m = mock_next_minor++;
++    (void)state;
++    mock_rmapi_gpus[m].domain = gpu->domain;
++    mock_rmapi_gpus[m].bus = gpu->bus;
++    mock_rmapi_gpus[m].slot = gpu->slot;
++    mock_rmapi_gpus[m].live = true;
++    return m;
++}
++int nv_rs_rmapi_gpu_remove(void *state, u32 domain, u8 bus, u8 slot)
++{
++    (void)state;
++    for (int i = 0; i < 32; i++) {
++        if (mock_rmapi_gpus[i].live && mock_rmapi_gpus[i].domain == domain &&
++            mock_rmapi_gpus[i].bus == bus && mock_rmapi_gpus[i].slot == slot) {
++            mock_rmapi_gpus[i].live = false;
++            return 0;
++        }
++    }
++    return -ENOENT;
++}
++int nv_rs_rmapi_gpu_minor(void *state, u32 domain, u8 bus, u8 slot)
++{
++    (void)state;
++    for (int i = 0; i < 32; i++) {
++        if (mock_rmapi_gpus[i].live && mock_rmapi_gpus[i].domain == domain &&
++            mock_rmapi_gpus[i].bus == bus && mock_rmapi_gpus[i].slot == slot)
++            return i;
++    }
++    return -ENOENT;
++}
++int nv_rs_rmapi_gpu_open(void *state, u32 minor) { (void)state; (void)minor; return 0; }
++u32 nv_rs_rmapi_attach_register_count(void) { return 0; }
++u32 nv_rs_rmapi_attach_register(u32 index) { (void)index; return 0; }
++bool nv_rs_rmapi_gpu_needs_registers(void *state, u32 minor) { (void)state; (void)minor; return false; }
++int nv_rs_rmapi_gpu_attach_registers(void *state, u32 minor, const u32 *v, u32 c) { (void)state; (void)minor; (void)v; (void)c; return 0; }
++int nv_rs_rmapi_set_host_bridge(void *state, u16 v, u16 d) { (void)state; (void)v; (void)d; return 0; }
++int nv_rs_rmapi_set_force_p2p(void *state, u32 f) { (void)state; (void)f; return 0; }
++void nv_rs_rmapi_set_gsp_abi(u32 a) { (void)a; }
++int nv_rs_rmapi_gpu_release(void *state, u32 minor) { (void)state; (void)minor; return 0; }
++u32 nv_rs_rmapi_register_fd(bool a, bool b, bool c, bool d) { (void)a; (void)b; (void)c; (void)d; return 0; }
++int nv_rs_rmapi_prepare(void *s, u64 o, bool ad, bool ctl, u32 g, u32 cmd, u8 *t, size_t sz, u64 *a, size_t *l, int *r)
++{
++    (void)s; (void)o; (void)ad; (void)ctl; (void)g; (void)cmd; (void)t; (void)sz; (void)a; (void)l; (void)r;
++    return 1;
++}
++int nv_rs_rmapi_nested_plan(const u8 *t, size_t ts, const u8 *p, size_t ps, u64 *ni, u64 *no, size_t *nl)
++{
++    (void)t; (void)ts; (void)p; (void)ps; (void)ni; (void)no; (void)nl;
++    return 0;
++}
++int nv_rs_rmapi_execute(void *s, u64 o, bool ad, bool ctl, u32 g, u32 cmd, u8 *t, size_t ts, u8 *p, size_t ps, u8 *n, size_t ns, struct nv_rs_rmapi_write *w, u32 *wc)
++{
++    (void)s; (void)o; (void)ad; (void)ctl; (void)g; (void)cmd; (void)t; (void)ts; (void)p; (void)ps; (void)n; (void)ns; (void)w; (void)wc;
++    return 0;
++}
++int nv_rs_rmapi_copy_fault(u32 c, u8 *t, size_t s, bool w) { (void)c; (void)t; (void)s; (void)w; return -EFAULT; }
++int nv_rs_rmapi_close(void *s, u64 o) { (void)s; (void)o; return 0; }
++u32 nv_rs_rmapi_rc_recover_fault(u32 g, u64 ip, u32 x, u32 *ch, u32 *tsg, u32 *d) { (void)g; (void)ip; (void)x; (void)ch; (void)tsg; (void)d; return 0; }
++bool nv_rs_modeset_register_gpu(u32 id, u32 d, u8 b, u8 s, u8 f, void *dev) { (void)id; (void)d; (void)b; (void)s; (void)f; (void)dev; return true; }
++bool nv_rs_modeset_unregister_gpu(u32 id) { (void)id; return true; }
++int nv_rs_dmabuf_export_bar1_fd(struct pci_dev *p, u64 o, u64 l) { (void)p; (void)o; (void)l; return -EOPNOTSUPP; }
++
++static unsigned int checks = 0;
++#define CHECK(e) do { assert(e); checks++; } while (0)
++
++static void lifetime_on_kthread_wake(struct task_struct *t)
++{
++    struct nv_rs_gpu_owner *owner = (struct nv_rs_gpu_owner *)t->data;
++    if (mock_fail_pre_park) {
++        /* Execute runtime_kthread_fn immediately without setting runtime_parked */
++        nv_mock_task_finish(t);
++        return;
++    }
++    owner->runtime_parked = true;
++    owner->runtime_error = 0;
++    complete(&owner->runtime_ready);
++    owner->runtime_stopped.parked_task = t;
++}
++
++static int watched_pci_refs(int watch_idx)
++{
++    assert(watch_idx >= 0 && watch_idx < 16 && nv_mock_lt.pci_watch[watch_idx].in_use);
++    if (nv_mock_lt.pci_watch[watch_idx].freed)
++        return 0;
++    const struct nv_rs_pci *lp = (const struct nv_rs_pci *)nv_mock_lt.pci_watch[watch_idx].ptr;
++    return (int)lp->refs.c;
++}
++
++static struct pci_driver mock_own_drv = { .name = "nvidia_rs" };
++
++static void init_probe_m10_dev(struct pci_dev *dev, struct pci_bus *bus,
++                               struct pci_dev *ds_port, u32 *bar0_mem,
++                               const char *bdf, unsigned char bus_nr, int irq_nr)
++{
++    memset(dev, 0, sizeof(*dev));
++    memset(bus, 0, sizeof(*bus));
++    memset(bar0_mem, 0, 4096);
++    bus->domain = 0;
++    bus->number = bus_nr;
++    bus->self = ds_port;
++    INIT_LIST_HEAD(&bus->devices);
++    INIT_LIST_HEAD(&bus->children);
++
++    bar0_mem[0x000 / 4] = 0x1173d0a2u; /* GM107 PMC_BOOT_0 */
++    bar0_mem[0x004 / 4] = 0x00000000u;
++    bar0_mem[0xa00 / 4] = 0x1173d0a2u; /* PMC_BOOT_42 */
++
++    dev->dev.init_name = bdf;
++    dev->bus = bus;
++    dev->driver = &mock_own_drv;
++    dev->vendor = 0x10de;
++    dev->device = 0x13bd;
++    dev->subsystem_vendor = 0x10de;
++    dev->subsystem_device = 0x1160;
++    dev->class = (PCI_BASE_CLASS_DISPLAY << 16);
++    dev->pcie_type = PCI_EXP_TYPE_ENDPOINT;
++    dev->upstream = ds_port;
++    dev->dev_refs = 1;
++    dev->irq = irq_nr;
++    dev->master = true;
++    dev->cfg_cmd = PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
++    dev->bar0_backing = bar0_mem;
++    dev->resource[0] = (struct resource){ .start = 0x90000000ULL, .end = 0x90ffffffULL, .flags = IORESOURCE_MEM };
++    dev->resource[1] = (struct resource){ .start = 0x3b00000000ULL, .end = 0x3b0fffffffULL, .flags = IORESOURCE_MEM };
++    dev->resource[5] = (struct resource){ .start = 0xe000ULL, .end = 0xe07fULL, .flags = IORESOURCE_IO };
++    list_add_tail(&dev->bus_list, &bus->devices);
++}
++
++static void reset_env(bool with_rmapi)
++{
++    nv_mock_lt_reset();
++    nv_mock_lt.on_wake = lifetime_on_kthread_wake;
++    mock_next_reg_key = 0;
++    mock_fail_pre_park = false;
++    memset(mock_stop_rc_by_key, 0, sizeof(mock_stop_rc_by_key));
++    memset(nv_rs_rmapi_gpu_nodes, 0, sizeof(nv_rs_rmapi_gpu_nodes));
++    memset(nv_rs_hwmon_slots, 0, sizeof(nv_rs_hwmon_slots));
++    pci_target = "*";
++    m10_probe_only = false;
++    m10_runtime = true;
++    m10_init_ring = true;
++    m10_verified_end = 0;
++    runtime_engines = true;
++    CHECK(nv_rs_gpu_owner_queue_init() == 0);
++    if (with_rmapi)
++        CHECK(nv_rs_rmapi_node_init() == 0);
++}
++
++static void cleanup_env(bool with_rmapi)
++{
++    if (with_rmapi)
++        nv_rs_rmapi_node_exit();
++    nv_rs_gpu_owner_queue_destroy();
++}
++
++/* Scenario 1: Normal removal (1a: RMAPI-registered, 1b: non-RMAPI) */
++static void test_scenario_1_normal_removal(void)
++{
++    for (int mode = 0; mode < 2; mode++) {
++        bool with_rmapi = (mode == 0);
++        int base_refs = with_rmapi ? 3 : 2;
++        struct pci_dev root = { .dev = { .init_name = "0000:40:02.0" }, .pcie_type = PCI_EXP_TYPE_ROOT_PORT };
++        struct pci_dev pex_up = { .dev = { .init_name = "0000:42:00.0" }, .pcie_type = PCI_EXP_TYPE_UPSTREAM, .upstream = &root };
++        struct pci_dev pex_ds = { .pcie_type = PCI_EXP_TYPE_DOWNSTREAM, .upstream = &pex_up };
++        struct pci_dev dev;
++        struct pci_bus bus;
++        u32 bar0[1024];
++
++        reset_env(with_rmapi);
++        init_probe_m10_dev(&dev, &bus, &pex_ds, bar0, "0000:44:00.0", 0x44, 100);
++
++        /* Phase A: Real nv_rs_probe */
++        CHECK(nv_rs_probe(&dev, NULL) == 0);
++        struct nv_rs_gpu_owner *owner = pci_get_drvdata(&dev);
++        CHECK(owner != NULL && owner->pci != NULL);
++        int wp = nv_mock_watch_pci(owner->pci);
++        int wo = nv_mock_watch_owner(owner);
++        CHECK(nv_rs_m10_arm_handoff(owner->pci, 0xd0012020u) == 0);
++        bar0[0x200 / 4] = 0x12345678u;
++
++        CHECK(nv_mock_lt.module_refs == 0);
++        CHECK(nv_mock_lt.caller_task_refs == 0);
++        CHECK(watched_pci_refs(wp) == base_refs);
++        CHECK(dev.region0_held == 1);
++
++        /* Phase B: nv_rs_gpu_owner_runtime_start -> +1 module_refs, +1 task_refs, +1 pci_refs */
++        CHECK(nv_rs_gpu_owner_runtime_start(owner) == 0);
++        CHECK(nv_mock_lt.module_refs == 1);
++        CHECK(nv_mock_lt.caller_task_refs == 1 && nv_mock_lt.live_tasks == 1);
++        CHECK(nv_mock_lt.kthread_stops == 0);
++        CHECK(watched_pci_refs(wp) == base_refs + 1);
++
++        /* Phase C: Explicit clean nv_rs_gpu_owner_runtime_stop -> joins kthread_stop, releases pins */
++        CHECK(nv_rs_gpu_owner_runtime_stop(owner) == 0);
++        CHECK(nv_mock_lt.module_refs == 0);
++        CHECK(nv_mock_lt.caller_task_refs == 0 && nv_mock_lt.live_tasks == 0);
++        CHECK(nv_mock_lt.kthread_stops == 1 && nv_mock_lt.tasks_freed == 1);
++        CHECK(watched_pci_refs(wp) == base_refs);
++        CHECK(!nv_mock_lt.pci_watch[wp].freed && !nv_mock_lt.owner_watch[wo].freed);
++
++        /* Phase D: nv_rs_remove -> idempotent stop, 0 refs, pci & owner freed, PMC restored */
++        nv_rs_remove(&dev);
++        CHECK(nv_mock_lt.module_refs == 0);
++        CHECK(nv_mock_lt.caller_task_refs == 0 && nv_mock_lt.live_tasks == 0);
++        CHECK(nv_mock_lt.kthread_stops == 1);
++        CHECK(watched_pci_refs(wp) == 0);
++        CHECK(nv_mock_lt.pci_freed_count == 1 && nv_mock_lt.owner_freed_count == 1);
++        CHECK(dev.region0_held == 0 && dev.dev_refs == 1);
++        CHECK(nv_rs_gpu_owner_pending() == 0);
++        CHECK(nv_mock_lt.kzalloc_live == 0);
++        CHECK(bar0[0x200 / 4] == 0xd0012020u);
++
++        cleanup_env(with_rmapi);
++    }
++}
++
++/* Scenario 2a: Synchronous stop refusal (-EBUSY) WITH RMAPI reader on 4-die PEX8747 card */
++static void test_scenario_2a_stop_refusal_with_rmapi_reader(void)
++{
++    struct pci_dev root = { .dev = { .init_name = "0000:40:02.0" }, .pcie_type = PCI_EXP_TYPE_ROOT_PORT };
++    struct pci_dev pex_up = { .dev = { .init_name = "0000:42:00.0" }, .pcie_type = PCI_EXP_TYPE_UPSTREAM, .upstream = &root };
++    struct pci_dev pex_ds[4], dev[4];
++    struct pci_bus bus[4];
++    u32 bar0[4][1024];
++    const char *bdfs[4] = { "0000:44:00.0", "0000:45:00.0", "0000:46:00.0", "0000:47:00.0" };
++    int wp[4], wo[4];
++    struct nv_rs_pci *lease0 = NULL;
++    u16 cmd = 0;
++    u32 val = 0;
++
++    reset_env(true);
++    for (int i = 0; i < 4; i++) {
++        memset(&pex_ds[i], 0, sizeof(pex_ds[i]));
++        pex_ds[i].pcie_type = PCI_EXP_TYPE_DOWNSTREAM;
++        pex_ds[i].upstream = &pex_up;
++        init_probe_m10_dev(&dev[i], &bus[i], &pex_ds[i], bar0[i], bdfs[i], (unsigned char)(0x44 + i), 110 + i);
++        CHECK(nv_rs_probe(&dev[i], NULL) == 0);
++        struct nv_rs_gpu_owner *o = pci_get_drvdata(&dev[i]);
++        wp[i] = nv_mock_watch_pci(o->pci);
++        wo[i] = nv_mock_watch_owner(o);
++        if (i == 0)
++            lease0 = o->pci;
++        CHECK(watched_pci_refs(wp[i]) == 3);
++        CHECK(nv_rs_gpu_owner_runtime_start(o) == 0);
++        CHECK(watched_pci_refs(wp[i]) == 4);
++    }
++    CHECK(nv_mock_lt.module_refs == 4);
++    CHECK(nv_mock_lt.caller_task_refs == 4 && nv_mock_lt.live_tasks == 4);
++
++    /* Arm PMC handoff on Die 0 (wedged) and Sibling Die 1 (healthy) */
++    CHECK(nv_rs_m10_arm_handoff(lease0, 0xd0012020u) == 0);
++    bar0[0][0x200 / 4] = 0xbad0fb6du;
++    struct nv_rs_gpu_owner *owner1 = pci_get_drvdata(&dev[1]);
++    CHECK(nv_rs_m10_arm_handoff(owner1->pci, 0xd0012020u) == 0);
++    bar0[1][0x200 / 4] = 0x11111111u;
++
++    /* Inject synchronous stop refusal (-EBUSY) ONLY on Die 0 */
++    mock_stop_rc_by_key[0] = -EBUSY;
++
++    /* Unbind Die 0 */
++    nv_rs_remove(&dev[0]);
++
++    /* Die 0 task joined & freed, owner freed, single-die fenced, +1 module & +2 pci_refs retained! */
++    CHECK(nv_mock_lt.kthread_stops == 1 && nv_mock_lt.tasks_freed == 1);
++    CHECK(nv_mock_lt.caller_task_refs == 3 && nv_mock_lt.live_tasks == 3);
++    CHECK(nv_mock_lt.owner_watch[wo[0]].freed && nv_mock_lt.owner_freed_count == 1);
++    CHECK(!nv_mock_lt.pci_watch[wp[0]].freed && nv_mock_lt.pci_freed_count == 0);
++    CHECK(watched_pci_refs(wp[0]) == 2); /* +1 gpu_owner runtime pin + +1 rmapi_node->retained */
++    CHECK(nv_rs_rmapi_gpu_nodes[0].retained);
++    CHECK(nv_mock_lt.module_refs == 4);  /* Die 0's +1 THIS_MODULE pin stays retained! */
++    CHECK(dev[0].region0_held == 1);
++    CHECK(nv_rs_pci_is_aer_fenced(lease0) && nv_rs_pci_is_removed(lease0));
++    CHECK(!dev[0].master);
++    CHECK(pci_read_config_word(&dev[0], PCI_COMMAND, &cmd) == 0 && !(cmd & PCI_COMMAND_MASTER));
++    CHECK(bar0[0][0x200 / 4] == 0xbad0fb6du);
++
++    /* PEX8747 Sibling Dies 1..3 remain live, unfenced, bus-master enabled, and unbind cleanly to 0! */
++    for (int i = 1; i < 4; i++) {
++        struct nv_rs_gpu_owner *oi = pci_get_drvdata(&dev[i]);
++        CHECK(!nv_rs_pci_is_aer_fenced(oi->pci) && !nv_rs_pci_is_removed(oi->pci));
++        CHECK(dev[i].master);
++        CHECK(pci_read_config_word(&dev[i], PCI_COMMAND, &cmd) == 0 && (cmd & PCI_COMMAND_MASTER) != 0);
++        CHECK(nv_rs_pci_read32(oi->pci, 0, &val) == 0 && val == 0x1173d0a2u);
++        nv_rs_remove(&dev[i]);
++        CHECK(watched_pci_refs(wp[i]) == 0);
++        CHECK(nv_mock_lt.pci_watch[wp[i]].freed && nv_mock_lt.owner_watch[wo[i]].freed);
++        CHECK(dev[i].region0_held == 0);
++    }
++    CHECK(bar0[1][0x200 / 4] == 0xd0012020u);
++
++    /* Final card state: siblings 1..3 completely freed; Die 0 keeps module_refs=1 & pci_refs=2! */
++    CHECK(nv_mock_lt.kthread_stops == 4 && nv_mock_lt.tasks_freed == 4);
++    CHECK(nv_mock_lt.caller_task_refs == 0 && nv_mock_lt.live_tasks == 0);
++    CHECK(nv_mock_lt.owner_freed_count == 4);
++    CHECK(nv_mock_lt.pci_freed_count == 3);
++    CHECK(nv_mock_lt.module_refs == 1);
++    CHECK(watched_pci_refs(wp[0]) == 2 && !nv_mock_lt.pci_watch[wp[0]].freed);
++
++    cleanup_env(true);
++    /* Even if rmapi_node_exit ran, neither cookie nor gpu_owner pin was dropped: pci_refs stays 2! */
++    CHECK(watched_pci_refs(wp[0]) == 2 && nv_mock_lt.module_refs == 1);
++}
++
++/* Scenario 2b: Synchronous stop refusal (-EIO) WITHOUT RMAPI reader (/dev/nvidia-rs-<bdf> path) */
++static void test_scenario_2b_stop_refusal_without_rmapi_reader(void)
++{
++    struct pci_dev root = { .dev = { .init_name = "0000:40:02.0" }, .pcie_type = PCI_EXP_TYPE_ROOT_PORT };
++    struct pci_dev dev;
++    struct pci_bus bus;
++    u32 bar0[1024];
++    u16 cmd = 0;
++
++    reset_env(false); /* nv_rs_rmapi_state == NULL -> node->release absent! */
++    init_probe_m10_dev(&dev, &bus, &root, bar0, "0000:44:00.0", 0x44, 120);
++
++    CHECK(nv_rs_probe(&dev, NULL) == 0);
++    struct nv_rs_gpu_owner *owner = pci_get_drvdata(&dev);
++    struct nv_rs_pci *lease = owner->pci;
++    int wp = nv_mock_watch_pci(lease);
++    int wo = nv_mock_watch_owner(owner);
++    CHECK(watched_pci_refs(wp) == 2); /* +1 owner->owns_pci + +1 bound_gpus */
++
++    CHECK(nv_rs_m10_arm_handoff(lease, 0xd0012020u) == 0);
++    bar0[0x200 / 4] = 0xbad0fb6du;
++
++    CHECK(nv_rs_gpu_owner_runtime_start(owner) == 0);
++    CHECK(nv_mock_lt.module_refs == 1);
++    CHECK(nv_mock_lt.caller_task_refs == 1 && nv_mock_lt.live_tasks == 1);
++    CHECK(watched_pci_refs(wp) == 3); /* +1 gpu_owner runtime pin */
++
++    mock_stop_rc_by_key[0] = -EIO;
++    nv_rs_remove(&dev);
++
++    /* Subcase 2b verified: owner freed, kthread exited, single-die fenced, AND
++     * gpu_owner's runtime pin keeps module_refs=1 and pci_refs=1 (NO raw eng.pci UAF!) */
++    CHECK(nv_mock_lt.kthread_stops == 1 && nv_mock_lt.tasks_freed == 1);
++    CHECK(nv_mock_lt.caller_task_refs == 0 && nv_mock_lt.live_tasks == 0);
++    CHECK(nv_mock_lt.owner_watch[wo].freed && nv_mock_lt.owner_freed_count == 1);
++    CHECK(nv_mock_lt.module_refs == 1);
++    CHECK(watched_pci_refs(wp) == 1 && !nv_mock_lt.pci_watch[wp].freed && nv_mock_lt.pci_freed_count == 0);
++    CHECK(dev.region0_held == 1);
++    CHECK(nv_rs_pci_is_aer_fenced(lease) && nv_rs_pci_is_removed(lease));
++    CHECK(pci_read_config_word(&dev, PCI_COMMAND, &cmd) == 0 && !(cmd & PCI_COMMAND_MASTER));
++    CHECK(bar0[0x200 / 4] == 0xbad0fb6du);
++
++    cleanup_env(false);
++}
++
++/* Scenario 3: Pre-park startup failure, try_module_get / kthread_create failures, & idempotency */
++static void test_scenario_3_startup_failures_and_stop_idempotency(void)
++{
++    struct pci_dev root = { .dev = { .init_name = "0000:40:02.0" }, .pcie_type = PCI_EXP_TYPE_ROOT_PORT };
++    struct pci_dev dev;
++    struct pci_bus bus;
++    u32 bar0[1024];
++
++    reset_env(true);
++    init_probe_m10_dev(&dev, &bus, &root, bar0, "0000:44:00.0", 0x44, 130);
++    CHECK(nv_rs_probe(&dev, NULL) == 0);
++    struct nv_rs_gpu_owner *owner = pci_get_drvdata(&dev);
++    int wp = nv_mock_watch_pci(owner->pci);
++    int wo = nv_mock_watch_owner(owner);
++    CHECK(watched_pci_refs(wp) == 3);
++
++    /* 3a: Dying module (try_module_get == false) -> -ENODEV, zero leaked refs */
++    nv_mock_lt.module_dying = true;
++    CHECK(nv_rs_gpu_owner_runtime_start(owner) == -ENODEV);
++    nv_mock_lt.module_dying = false;
++    CHECK(nv_mock_lt.module_refs == 0 && watched_pci_refs(wp) == 3 && nv_mock_lt.caller_task_refs == 0);
++
++    /* 3b: kthread_create failure (-ENOMEM) -> rolls back pci_put & module_put */
++    nv_mock_lt.kthread_create_fail_err = -ENOMEM;
++    CHECK(nv_rs_gpu_owner_runtime_start(owner) == -ENOMEM);
++    nv_mock_lt.kthread_create_fail_err = 0;
++    CHECK(nv_mock_lt.module_refs == 0 && watched_pci_refs(wp) == 3 && nv_mock_lt.caller_task_refs == 0);
++
++    /* 3c: Pre-park startup failure (-EIO before runtime_parked) -> joins kthread_stop & releases pins */
++    mock_fail_pre_park = true;
++    mock_pre_park_err = -EIO;
++    CHECK(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
++    mock_fail_pre_park = false;
++    CHECK(!nv_rs_gpu_owner_runtime_is_started(owner));
++    CHECK(!nv_rs_gpu_owner_runtime_stop_failed(owner));
++    CHECK(nv_mock_lt.kthread_stops == 1 && nv_mock_lt.tasks_freed == 1);
++    CHECK(nv_mock_lt.caller_task_refs == 0 && nv_mock_lt.live_tasks == 0);
++    CHECK(nv_mock_lt.module_refs == 0 && watched_pci_refs(wp) == 3);
++
++    /* 3d-1: Start cleanly, then call nv_rs_gpu_owner_runtime_stop() 3x -> idempotent! */
++    CHECK(nv_rs_gpu_owner_runtime_start(owner) == 0);
++    CHECK(nv_mock_lt.module_refs == 1 && watched_pci_refs(wp) == 4);
++    CHECK(nv_rs_gpu_owner_runtime_stop(owner) == 0);
++    CHECK(nv_rs_gpu_owner_runtime_stop(owner) == 0);
++    CHECK(nv_rs_gpu_owner_runtime_stop(owner) == 0);
++    CHECK(nv_mock_lt.kthread_stops == 2 && nv_mock_lt.tasks_freed == 2);
++    CHECK(nv_mock_lt.module_refs == 0 && watched_pci_refs(wp) == 3);
++
++    /* Clean remove after pre-park + clean-restart cycle -> 0 refs, NOT wedge-fenced! */
++    nv_rs_remove(&dev);
++    CHECK(watched_pci_refs(wp) == 0 && nv_mock_lt.pci_watch[wp].freed && nv_mock_lt.owner_watch[wo].freed);
++    CHECK(nv_mock_lt.module_refs == 0 && nv_mock_lt.kzalloc_live == 0);
++
++    /* 3d-2: Refused stop idempotency: 3x repeat calls return -EBUSY without double-stop or double-put */
++    struct pci_dev dev2;
++    struct pci_bus bus2;
++    u32 bar0_2[1024];
++    init_probe_m10_dev(&dev2, &bus2, &root, bar0_2, "0000:45:00.0", 0x45, 131);
++    CHECK(nv_rs_probe(&dev2, NULL) == 0);
++    struct nv_rs_gpu_owner *owner2 = pci_get_drvdata(&dev2);
++    int wp2 = nv_mock_watch_pci(owner2->pci);
++    mock_stop_rc_by_key[owner2->key.index] = -EBUSY;
++    CHECK(nv_rs_gpu_owner_runtime_start(owner2) == 0);
++    CHECK(nv_mock_lt.module_refs == 1 && watched_pci_refs(wp2) == 4);
++    CHECK(nv_rs_gpu_owner_runtime_stop(owner2) == -EBUSY);
++    CHECK(nv_rs_gpu_owner_runtime_stop(owner2) == -EBUSY);
++    CHECK(nv_rs_gpu_owner_runtime_stop(owner2) == -EBUSY);
++    CHECK(nv_mock_lt.kthread_stops == 3 && nv_mock_lt.tasks_freed == 3);
++    CHECK(nv_mock_lt.module_refs == 1 && watched_pci_refs(wp2) == 4);
++    nv_rs_remove(&dev2);
++    CHECK(nv_mock_lt.module_refs == 1 && watched_pci_refs(wp2) == 2);
++
++    cleanup_env(true);
++}
++
++int main(void)
++{
++    test_scenario_1_normal_removal();
++    test_scenario_2a_stop_refusal_with_rmapi_reader();
++    test_scenario_2b_stop_refusal_without_rmapi_reader();
++    test_scenario_3_startup_failures_and_stop_idempotency();
++    printf("{\"owner_lifetime_checks\":%u,\"scenarios_verified\":[\"1a_normal_rmapi\",\"1b_normal_non_rmapi\",\"2a_refused_with_rmapi\",\"2b_refused_without_rmapi\",\"3_startup_and_idempotency\"],\"physical_device_access\":false}\n",
++           checks);
++    return 0;
++}
+diff --git a/tests/pci-aer/rmapi_aer_tests.c b/tests/pci-aer/rmapi_aer_tests.c
+index a4179e5..3ed23e3 100644
+--- a/tests/pci-aer/rmapi_aer_tests.c
++++ b/tests/pci-aer/rmapi_aer_tests.c
+@@ -151,16 +151,13 @@ void nv_rs_gpu_release_driver(void *s)
+     }
+ }
+ 
+-static struct task_struct nv_mock_dummy_task = { .x = 1 };
+-struct task_struct *nv_mock_kthread_run(int (*fn)(void *), void *data)
++static void mock_on_kthread_wake(struct task_struct *t)
+ {
+-    struct nv_rs_gpu_owner *owner = (struct nv_rs_gpu_owner *)data;
++    struct nv_rs_gpu_owner *owner = (struct nv_rs_gpu_owner *)t->data;
+     owner->runtime_parked = true;
+     owner->runtime_error = 0;
+     complete(&owner->runtime_ready);
+-    owner->runtime_stopped.kthread_fn = fn;
+-    owner->runtime_stopped.kthread_data = data;
+-    return &nv_mock_dummy_task;
++    owner->runtime_stopped.parked_task = t;
+ }
+ 
+ /* Rust RMAPI state stubs matching rmapi_node.c exact extern prototypes */
+@@ -269,6 +266,13 @@ void nv_mock_on_sync_irq(unsigned int irq)
+     assert((lock_mask & (LK_AER | LK_RMAPI | LK_PCI)) == 0);
+ }
+ 
++void nv_mock_on_trpnd_wait(struct pci_dev *p)
++{
++    (void)p;
++    /* pci_wait_for_pending_transaction sleeps (msleep): MUST NEVER run under any driver/mm lock! */
++    assert((lock_mask & (LK_MMAP | LK_AER | LK_RMAPI | LK_PCI | LK_IMMAP)) == 0);
++}
++
+ int nv_mock_remap_pfn_range(struct vm_area_struct *vma, unsigned long addr,
+                             unsigned long pfn, unsigned long size, pgprot_t prot)
+ {
+@@ -414,12 +418,16 @@ static void setup_card(struct test_card *c)
+     for (int i = 0; i < 4; i++) {
+         c->bus[i].domain = 0;
+         c->bus[i].number = (unsigned char)(0x44 + i);
++        c->bus[i].self = &c->pex_ds[i];
+         INIT_LIST_HEAD(&c->bus[i].devices);
++        INIT_LIST_HEAD(&c->bus[i].children);
+         c->pex_ds[i].pcie_type = PCI_EXP_TYPE_DOWNSTREAM;
+         c->pex_ds[i].upstream = &c->pex_up;
++        c->pex_ds[i].subordinate = &c->bus[i];
+ 
+         c->dev[i].dev.init_name = bdfs[i];
+         c->dev[i].bus = &c->bus[i];
++        list_add_tail(&c->dev[i].bus_list, &c->bus[i].devices);
+         c->dev[i].vendor = 0x10de;
+         c->dev[i].device = 0x13bd;
+         c->dev[i].subsystem_vendor = 0x10de;
+@@ -711,6 +719,8 @@ static void test_e_non_aer_single_die_wedge_remove_148a29c(void)
+     u16 cmd = 0;
+ 
+     nv_mock_stop_runtime_calls = 0;
++    nv_mock_lt_reset();
++    nv_mock_lt.on_wake = mock_on_kthread_wake;
+     memset(nv_mock_stop_runtime_rc_by_idx, 0, sizeof(nv_mock_stop_runtime_rc_by_idx));
+     setup_card(&c);
+ 
+@@ -776,11 +786,23 @@ static void test_e_non_aer_single_die_wedge_remove_148a29c(void)
+     nv_mock_stop_runtime_rc_by_idx[0] = -EIO;
+     nv_mock_stop_runtime_rc_by_idx[2] = -EIO;
+ 
+-    /* 1. Run nv_rs_remove on Die 0 (starting with runtime_stop_failed == false!) */
++    /* 1. Run nv_rs_remove on Die 0 (starting with runtime_stop_failed == false!)
++     * With m10_reset_wedged_on_remove=true while vma0 is still retained (not yet munmapped),
++     * nv_rs_rmapi_has_active_clients() MUST block bus reset (-EBUSY, bus_resets == 0)! */
++    m10_reset_wedged_on_remove = true;
++    c.dev[0].cfg_devsta = PCI_EXP_DEVSTA_TRPND;
++    c.dev[0].trpnd_clear_on_wait = true;
+     nv_mock_release_driver_saw_fenced = false;
+     nv_mock_expect_fenced_on_release = &c.owner[0];
+     nv_rs_remove(&c.dev[0]);
+     nv_mock_expect_fenced_on_release = NULL;
++    m10_reset_wedged_on_remove = false;
++
++    CHECK(c.dev[0].trpnd_wait_calls == 1 && (c.dev[0].cfg_devsta & PCI_EXP_DEVSTA_TRPND) == 0);
++    CHECK(c.bus[0].bus_resets == 0); /* blocked by retained vma0 active_io_vmas == 1! */
++    CHECK(nv_rs_rmapi_has_active_clients(&c.dev[0]));
++    vma0.vm_ops->close(&vma0);
++    CHECK(!nv_rs_rmapi_has_active_clients(&c.dev[0]));
+ 
+     CHECK(nv_mock_stop_runtime_calls == 1);
+     CHECK(nv_rs_gpu_owner_runtime_stop_failed(&c.owner[0]));
+@@ -793,9 +815,12 @@ static void test_e_non_aer_single_die_wedge_remove_148a29c(void)
+     CHECK(!pte_is_live(&vma0));
+     CHECK(nv_mock_sync_irq_calls == 1 && nv_mock_last_sync_irq == c.dev[0].irq);
+ 
+-    /* Drop both refs on lease0_heap -> real nv_rs_pci_release MUST NOT write m10_saved_pmc! */
++    /* Drop owner + UVM refs on lease0_heap -> gpu_owner runtime pin retains +1 ref
++     * on lease0_heap and +1 THIS_MODULE ref, and BAR0+0x200 is untouched! */
++    int w0 = nv_mock_watch_pci(lease0_heap);
+     nv_rs_pci_put(lease0_heap);
+     nv_rs_pci_put(lease0_heap);
++    CHECK(!nv_mock_lt.pci_watch[w0].freed && lease0_heap->refs.c == 1);
+     CHECK(c.bar0[0][0x200 / 4] == 0xbad0fb6du);
+ 
+     /* Sibling Dies 1..3 remain 100% live, unfenced, VMAs intact! */
+@@ -836,6 +861,9 @@ static void test_e_non_aer_single_die_wedge_remove_148a29c(void)
+     CHECK(nv_rs_rmapi_release(&c.dev_inode[2], &f2) == 0);
+     runtime_engines = false;
+     teardown_card(&c);
++    /* Die 1 stopped cleanly during teardown_card; wedged Die 0 and Die 2 retain +2 THIS_MODULE refs */
++    CHECK(nv_mock_lt.module_refs == 2);
++    CHECK(nv_mock_lt.caller_task_refs == 0 && nv_mock_lt.live_tasks == 0);
+ }
+ 
+ int main(void)
+diff --git a/tools/test_m10_aer.sh b/tools/test_m10_aer.sh
+index d86e2f2..47f47cc 100755
+--- a/tools/test_m10_aer.sh
++++ b/tools/test_m10_aer.sh
+@@ -13,7 +13,7 @@ CC=${CC:-cc}
+ CFLAGS="-std=c11 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter -Wno-format ${EXTRA_CFLAGS:-}"
+ INC="-I tests/pci-aer/include -I kernel-open/nvidia"
+ 
+-for src in pci_driver.c gpu_owner.c pci_adapter.c hwmon_adapter.c rmapi_node.c; do
++for src in pci_driver.c gpu_owner.c pci_adapter.c hwmon_adapter.c rmapi_node.c uvm_node.c; do
+     # shellcheck disable=SC2086
+     "$CC" $CFLAGS $INC -fsyntax-only "kernel-open/nvidia/$src"
+ done
+@@ -25,3 +25,7 @@ done
+ # shellcheck disable=SC2086
+ "$CC" $CFLAGS $INC tests/pci-aer/rmapi_aer_tests.c -o "$OUT/rmapi_aer_tests"
+ "$OUT/rmapi_aer_tests"
++
++# shellcheck disable=SC2086
++"$CC" $CFLAGS $INC tests/pci-aer/owner_lifetime_tests.c -o "$OUT/owner_lifetime_tests"
++"$OUT/owner_lifetime_tests"

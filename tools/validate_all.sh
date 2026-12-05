@@ -14,6 +14,7 @@ step test_cuda_parity_libs python3 tools/test_cuda_parity_libs.py
 step test_cuda_parity_modules python3 tools/test_cuda_parity_modules.py
 step test_p2p_probe python3 tools/test_p2p_probe.py
 step test_t620_peer_tools python3 tools/test_t620_peer_tools.py
+step test_note_code_disjointness python3 tools/test_note_code_disjointness.py
 for t in device_software software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry native_compute pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do step test_$t sh tools/test_$t.sh; done
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step modules make modules

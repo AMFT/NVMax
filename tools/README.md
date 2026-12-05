@@ -8,7 +8,7 @@ turn raw captures into findings.
 Two provenance groups are kept apart on purpose:
 
 - **Repository tooling** — from the driver repository at the exported tip
-  `883ccf973f9a38d0ddb906fe3d76dd834fcbded4`, paths mirroring upstream `tools/`.
+  `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de`, paths mirroring upstream `tools/`.
 - **Capture tooling** — `capture/`, the per-trial samplers, guest commands, host-side runners
   and summarizers used for the paired runs. These were not committed to the driver repository.
 
@@ -16,7 +16,7 @@ Two provenance groups are kept apart on purpose:
 
 | Path | Files | What it is |
 |---|---|---|
-| top level | 75 | The offline gate and its checks: `validate_all.sh`, 44 `check_*.py` verifiers (GM107 register models, class database, RAMFC image, runlist header, FECS/GPCCS layout, memory-controller startup, PCI BARs, …), `oracle_maxwell_pascal.py`, `extract_gm107_firmware.py`, `compile_gm107_board.py`, `gm107_channel_world.py`, `summarize_gm107_startup.py`, and the CUDA/parity helpers. |
+| top level | 76 | The offline gate and its checks: `validate_all.sh`, 44 `check_*.py` verifiers (GM107 register models, class database, RAMFC image, runlist header, FECS/GPCCS layout, memory-controller startup, PCI BARs, …), `test_note_code_disjointness.py` (added with the `2e1ff2f` refresh — `validate_all.sh` gained a gate step that calls it, so the two ship together), `oracle_maxwell_pascal.py`, `extract_gm107_firmware.py`, `compile_gm107_board.py`, `gm107_channel_world.py`, `summarize_gm107_startup.py`, and the CUDA/parity helpers. |
 | `vm/` | 56 | Disposable-guest runners and observers. Top level: `run_vfio_guest.py`, `run_guest.py`, `build_guest_test.sh`, `build_initramfs.sh`, `verify_rust_guest.py`, `guest_results.py`, `test_gm107_runtime_teardown.py`, the `mm-arch-info-*` observer/guard set, and the `m10-channel-window.h` / `m10-context-call.h` client hooks. Subdirectories: `t620-r580/` (stock-driver guest with a thermal guard), `t620-probe/`, `t620-local-activation/`, `t620-clock-ab/` (clock A/B probes and ROM decoding), `gm107-peer-vulkan/` (peer transfers over Vulkan), `m10-drm-peer/`. |
 | `iommu_probe/` | 2 | The IOMMU mapping probe used to measure the host's peer facts. |
 | `tests/` | 3 | Tests for the tooling itself. |

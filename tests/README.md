@@ -2,7 +2,7 @@
 
 The 9 files under upstream `tests/` that differ between the fork point
 `f002da37b2975830c6b7dabfac14ca219a631558` and the exported tip
-`883ccf973f9a38d0ddb906fe3d76dd834fcbded4`. Paths mirror upstream, so this directory can be
+`2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de`. Paths mirror upstream, so this directory can be
 copied straight over an NVDriver checkout's `tests/`.
 
 | Path | What it is |
@@ -13,5 +13,5 @@ copied straight over an NVDriver checkout's `tests/`.
 | `native-compute/include/` | Headers for the native-compute path (`clc3c0qmd.h`) plus their README. |
 | `vm/edu_adapter_test.c`, `vm/rmapi_user_test.c`, `vm/test_result_gate.py` | Guest-side adapter and RMAPI user tests, and the gate that validates a run's result record. |
 
-The Phase 2 offline suite lives separately under `kernel/phase2/tests/pci-aer/`, because it
-belongs to the Phase 2 branch rather than this tip.
+The Phase 2 and Phase 3 offline suite lives separately under `kernel/phase2/tests/pci-aer/`,
+because it belongs to the Phase 2/3 branch rather than this tip.

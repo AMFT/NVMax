@@ -8,7 +8,7 @@ Copy it over an NVDriver checkout at the fork point to obtain that state; see
 | | |
 |---|---|
 | Upstream fork point | `f002da37b2975830c6b7dabfac14ca219a631558` (nvdriver/nvdriver) |
-| Exported tip | `30799aa16d8942aee866e104c28ec17042888f32` (2026-12-05 11:21 CST) |
+| Exported tip | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` (2026-12-05 12:43 CST) |
 | Layout | upstream paths preserved: `src/nvidia/src/…`, `src/nvidia/kernel/…`, `src/nvidia/tests/…` |
 
 ## Composition
@@ -40,6 +40,9 @@ Copy it over an NVDriver checkout at the fork point to obtain that state; see
 - A preserved pre-existing GM107 GR-FIFO register-list change (`542d123`), whose original
   authorship could not be established.
 
+The only driver change after `30799aa` is `2e1ff2f`, which reformats
+`src/nvidia/tests/gr_netlist_pack.rs` and changes no behaviour.
+
 ## `patches/` — committed work that is *not* merged into this tip
 
 Three lines of committed work are not ancestors of the exported tip. They are provided as patches
@@ -62,9 +65,11 @@ cannot be applied to that tree — see below.
 cp -R driver/src/. <nvdriver>/src/          # the exported tip state
 ```
 
-The patches do not compose with that state. Verified results:
+The patches do not compose with that state. Verified results — measured against a **full checkout
+at the exported tip `2e1ff2f`**, not against the fork-point-plus-`cp` tree above, because `0002`
+also touches `tests/` and `tools/`:
 
-| Patch | Its own base | Against the exported tip (`30799aa`) |
+| Patch | Its own base | Against the exported tip (`2e1ff2f`) |
 |---|---|---|
 | `0001` | a tree at `af9af16` — applies cleanly, and `0002` then applies on top | **fails**: `src/nvidia/kernel/rmapi_engine.rs:194` and `src/nvidia/src/fifo/gm107.rs:5` |
 | `0002` | a tree at `b4001df` | applies cleanly |

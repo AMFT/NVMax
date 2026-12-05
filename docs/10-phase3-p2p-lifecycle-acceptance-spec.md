@@ -8,7 +8,8 @@ Eight acceptance criteria, `P3-AC1` through `P3-AC8`, are specified below.
 The criteria are derived from a reference peer-transport substrate and from the GM107 MMU v1
 page-table encoding; the routing and peer-identity facts they rest on are stated in
 §2 so an implementer does not have to re-derive them.
-**None of these criteria has been implemented or exercised on hardware yet.**
+**None of these criteria has been exercised on hardware.** The offline scaffolding and its unit
+tests now exist and are committed — see §1 — but every result they produce is mock-based.
 
 ---
 
@@ -27,14 +28,25 @@ Approved 2026-12-05. The deliverable is therefore **offline scaffolding plus off
 tests** — the acceptance criteria in this document are the specification those tests must
 satisfy.
 
+The approval terms above describe how the work was to be *authored*. It has since been committed
+and published: three commits (`be26bbd`, `14ad4f7`, `c9739a7`) on the Phase 2 working branch,
+followed by four review commits, all exported under `kernel/phase2/`. The "stays unstaged, is not
+committed or pushed by its author" clause no longer describes the current state.
+
 ### Status of this document
 
 | Item | State |
 |---|---|
 | `P3-AC1`..`P3-AC8` | Specified, below |
-| Offline scaffolding | Approved; not described here because it does not exist yet |
-| Offline unit tests | Approved; not described here because they do not exist yet |
+| Offline scaffolding | **Committed** — `be26bbd` (peer PTE), `14ad4f7` (peer routes), `c9739a7` (PEX8747 ACS/multicast); published in `kernel/phase2/` |
+| Offline unit tests | **Committed** — `tests/pci-aer/p3_pex_lifecycle_tests.c`, 125 checks passing at `a8e43af` |
 | Hardware validation | Not approved, not performed |
+
+The new suite names `P3-AC8` explicitly (automatic single-die wedge detach) and its header
+describes coverage of the PEX8747 ACS relax lease, the `< 1 TiB` multicast group lifecycle and
+2× M10 switch isolation. **This document does not establish that `P3-AC1` through `P3-AC7` are
+covered** — the criteria remain the specification, and a reader should check the test source
+rather than assume one suite satisfies all eight.
 
 ### Where the criteria come from
 
@@ -453,6 +465,11 @@ those citations are marked `[A]` and are distinct from the `[S]` source reading.
 directly from the committed tree at `f4f9d4e` (`git show`, file reads only — no checkout, no
 commit, no working-tree change). The MMU bit positions, address bounds and PTE field semantics in
 §2 are reproduced from the cited analysis and were not independently re-derived.
+
+**Note on the branch advancing.** That re-verification was performed against `f4f9d4e`. The branch
+has since moved to `a8e43af`, and five of the Phase 2 C-shim files changed on the way
+(`gpu_owner.c`, `pci_driver.c`, `pci_driver.h`, `rmapi_node.c`, `uvm_node.c`). Symbol names and
+line references quoted in this document were not re-checked against the published tip.
 
 **Evidence-class legend.** `[T]` observed on real hardware or from the original driver · `[O]`
 observed in a log or run artifact · `[A]` static analysis — reasoning over structure, not

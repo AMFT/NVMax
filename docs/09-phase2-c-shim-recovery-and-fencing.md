@@ -4,7 +4,8 @@ The NVMax C kernel shim (`kernel-open/nvidia/`) carries three hardening deltas: 
 `(THIS_MODULE, nv_rs_pci, task_struct)` ownership invariant, a sleeping-safe PCIe
 pending-transaction (`TRPND`) drain plus a UVM link-down gate, and a fail-closed per-die
 PEX8747 downstream-port `pci_reset_bus()` guard.
-All three are covered by an offline host test suite totalling **1,053 checks**.
+All three are covered by an offline host test suite that totalled **1,053 checks** at the Phase 2
+commit and **1,178 checks** at the branch tip now published in `kernel/phase2/`.
 **None of the three deltas has been exercised on hardware.** Every result below comes from
 static reading of the committed source plus a mock-based offline suite; no GPU, no `/dev/nvidia*`
 node and no PCIe transaction was involved.
@@ -21,7 +22,8 @@ This document describes the Phase 2 C-shim work as it stands in the committed tr
 | Commit | `f4f9d4ebcd9611126fedc92e753c0ba01e50a8f8` |
 | Parent | `017928b` (`Fence a single M10 die when runtime stop fails during PCI removal`) |
 | Change size | 14 files, +1484 / −58 |
-| Push state | Pushed to the project's internal Forgejo remote; **not** published to the NVMax GitHub repository |
+| Branch tip since | `a8e43af62462af60eb1fa88f97a0224fad0f2f89` — Phase 3 plus four review commits |
+| Published state | Published in `kernel/phase2/`, which carries the cumulative `017928b` → `a8e43af` patch |
 
 The three deltas land in four production files plus their headers:
 
@@ -303,7 +305,7 @@ files call, including `pci_wait_for_pending_transaction()`,
 `pci_read_config_word()`, `pcie_capability_read_word()`, `pci_reset_bus()`,
 `pci_dev_is_disconnected()` and `kthread_create()` / `kthread_stop()`.
 
-### Reported totals
+### Reported totals at `f4f9d4e`
 
 | Suite | Source | Result |
 |---|---|---|
@@ -316,6 +318,28 @@ files call, including `pci_wait_for_pending_transaction()`,
 
 Both `arm64` and `-arch x86_64` builds are covered; the host PCI fixture suite is `x86_64`-only.
 All three test binaries report `physical_device_access: false` in their JSON summary.
+
+### Reported totals at `a8e43af` — the published pin
+
+The branch has since advanced. Three Phase 3 commits and four review commits landed on it, one
+of which (`10a1f0b`) dropped `-Wno-format` from the build and another (`a8e43af`) made the gate
+pass under gcc as well as clang. A fourth test binary joined the suite. These totals were
+**measured at `a8e43af`**, not carried forward:
+
+| Suite | Source | Result |
+|---|---|---|
+| `-fsyntax-only`, 6 production C files | `tools/test_m10_aer.sh` | 6/6 PASS, 0 warnings, `-Wno-format` removed |
+| `m10_aer_tests` | `tests/pci-aer/m10_aer_tests.c` | **439/439 PASS** |
+| `rmapi_aer_tests` | `tests/pci-aer/rmapi_aer_tests.c` | **193/193 PASS**, 465 lock-order events verified acyclic |
+| `owner_lifetime_tests` | `tests/pci-aer/owner_lifetime_tests.c` | **169/169 PASS**, scenarios 1a / 1b / 2a / 2b / 3 |
+| `p3_pex_lifecycle_tests` (new, Phase 3) | `tests/pci-aer/p3_pex_lifecycle_tests.c` | **125/125 PASS** |
+| Host PCI fixtures (`x86_64`) | `src/nvidia/kernel/pci-fixtures.c` + `tests/pci-mock/ffi.c` | **252/252 PASS** |
+| **Total** | | **1,178** |
+
+Measured on x86_64 Linux (gcc 14.2.0, rustc 1.100.0); the AER suite also runs unchanged on
+macOS and arm64. Every binary reports `physical_device_access: false`. The host fixture suite
+remains `x86_64`-only — it compiles `pci-fixtures.c`, which uses the x86 `sfence` instruction,
+so it does not build on arm64.
 
 The `owner_lifetime_tests` binary names its covered scenarios explicitly:
 `1a_normal_rmapi`, `1b_normal_non_rmapi`, `2a_refused_with_rmapi`,
@@ -342,10 +366,11 @@ assertion `nv_mock_on_sync_irq()` applies the same rule to `synchronize_irq()`.
 - The suite proves the guard's **decision logic** — the `-EXDEV` / `-EBUSY` verdicts, the
   sibling `bus_resets == 0` counter, and the retained-reference accounting — not that a real
   `pci_reset_bus()` on a PEX8747 recovers a wedged die.
-- The 252 host PCI fixture checks are reported from the earlier Phase 2 verification pass. The
-  Phase 2 consolidation commit records that they were **not re-run at commit time**; the 1,053
-  total is the sum of the two sets, one of which was re-verified immediately before the commit
-  and one of which was carried forward from the earlier pass.
+- The 252 host PCI fixture checks were, at `f4f9d4e`, reported from the earlier Phase 2
+  verification pass: the consolidation commit recorded that they were **not re-run at commit
+  time**, so the 1,053 total was the sum of two sets, one re-verified immediately before the
+  commit and one carried forward. **They have since been re-run** at `a8e43af` and still report
+  252/252, which is why the published total is now 1,178 rather than 1,053.
 
 ---
 
@@ -406,8 +431,10 @@ committed Phase 2 C shim itself. The deltas were authored and verified offline o
 kernel shim. No GPU was powered, probed, fenced, reset or removed; no `/dev/nvidia*` node was
 opened; no `rmmod`, PCI hot-remove or AER error injection was performed; no real
 `pci_reset_bus()` was issued against a PEX8747 downstream port; and no `TRPND` bit was observed on
-real hardware. The change itself touches only `kernel-open/nvidia/` and `tests/pci-aer/`, with no
-Rust-side (`src/`) modification.
+real hardware. The Phase 2 change itself touches only `kernel-open/nvidia/` and `tests/pci-aer/`,
+with no Rust-side (`src/`) modification — that remains true of Phase 2, but **not** of the branch
+as published: the three Phase 3 commits that followed add Rust under `src/nvidia/`, which is why
+`kernel/phase2/` now carries a `src/` subtree.
 
 **Re-verification for this document.** Every function name, line number, register value,
 constant and module-parameter semantic quoted above was re-read directly from the committed tree

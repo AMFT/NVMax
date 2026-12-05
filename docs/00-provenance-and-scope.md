@@ -45,18 +45,18 @@ Two qualifications matter for compliance:
 ## 2. What was exported, and from where
 
 The exported state is the **latest committed state** of the crew's work at the time of
-publication — `30799aa`, 2026-12-05 11:21 CST. Commits pushed to the crew's branches after that are
-not included. Two branches carry the newest work and they are **not merged into each other**, so
-both are represented here rather than silently reconciled.
+publication — `2e1ff2f`, 2026-12-05 12:43 CST on the main line, and `a8e43af`, 2026-12-05
+14:22 CST on the Phase 2/3 branch. Two branches carry the newest work and they are **not
+merged into each other**, so both are represented here rather than silently reconciled.
 
 | Area | Source ref | Commit | Contents |
 |---|---|---|---|
-| `driver/` | branch `minimax/m10-identity-4i0k` | `30799aa16d8942aee866e104c28ec17042888f32` (2026-12-05 11:21 CST) | 65 files under `src/` that differ between the fork point and this tip |
-| `kernel/` | same branch, extracted at `883ccf9` | `883ccf9` — unchanged through `30799aa` | 23 files under `kernel-open/` that differ between the fork point and this tip |
-| `kernel/phase2/` | branch `antigravity/m10-phase2-multidie` | `f4f9d4ebcd9611126fedc92e753c0ba01e50a8f8` (2026-12-05 09:18 CST) | the Phase 2 C-shim commit's 14 files, plus `phase2.patch` |
+| `driver/` | branch `minimax/m10-identity-4i0k` | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` (2026-12-05 12:43 CST) | 65 files under `src/` that differ between the fork point and this tip |
+| `kernel/` | same branch | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` | 23 files under `kernel-open/` that differ between the fork point and this tip |
+| `kernel/phase2/` | branch `antigravity/m10-phase2-multidie` | `a8e43af62462af60eb1fa88f97a0224fad0f2f89` (2026-12-05 14:22 CST) | the 22 files the Phase 2 and Phase 3 commits touch, at upstream paths, plus `phase2.patch` |
 | `driver/patches/` | branches `codex/m10-claude-phase1`, `codex/m10-cuda-timing`, `codex/preserved-bus-info-v2-20261204` | `b4001df373cfd0452e05435b1060c0b372863908`, `aab608e1abb0d11c9b889d10bcd9944e2702eda4`, `ea62c7ee70ac1ffd8287d586c2f6272dc66362b7` | three unmerged lines, as patches |
-| `tools/` | same branch, extracted at `883ccf9`, plus capture tooling | `883ccf9` — unchanged through `30799aa` | curated tooling; see `tools/README.md` |
-| `tests/` | same branch, extracted at `883ccf9` | `883ccf9` — unchanged through `30799aa` | 9 files under `tests/` that differ between the fork point and this tip |
+| `tools/` | same branch, plus capture tooling | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` | curated tooling; see `tools/README.md` |
+| `tests/` | same branch | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` | 9 files under `tests/` that differ between the fork point and this tip |
 | `docs/`, `evidence/` | crew analyses and run records | — | see below |
 
 ### The exported driver tip, in lineage order
@@ -69,7 +69,10 @@ semaphore waits, framebuffer partition geometry) → `b82f67a` (owned-flush line
 (identity capture harness: runner repoint, guest assertions, sampler banner) → `a1035c6`
 (**stock GM107 GR floorsweep block**) → `397494b` (floorsweep geometry notes, so a run can prove
 the block executed) → `30799aa` (**computed `0x418880` GPC MMU mirror** — closed negative, see
-`docs/13-gm107-gpc-mmu-mirror.md`).
+`docs/13-gm107-gpc-mmu-mirror.md`) → `2203061` (a note-code disjointness gate step; `tools/`)
+→ `06a05b5` (**bounded owner drain at unload, with a timeout and a warning**; `kernel-open/`)
+→ `16304d6` (`READ_ONCE`/`WRITE_ONCE` on every `runtime_parked` access; `kernel-open/`)
+→ `2e1ff2f` (formatting only; `src/nvidia/tests/gr_netlist_pack.rs`).
 
 ## 3. What is *not* merged into the exported tip
 
@@ -104,9 +107,25 @@ The Phase 2 kernel hardening is likewise a separate branch; see `kernel/README.m
 
 ## 4. Work that had not landed anywhere at publication
 
-- The **Phase 3 offline peer-route and PEX8747 ACS/multicast scaffolding** and its
-  `P3-AC1`..`P3-AC8` unit tests — approved, not committed. Its specification and validation
-  matrix are in `docs/10-…` and `docs/11-…`.
+**None.** Every line of work described in `docs/` is now committed, and the Phase 2/3 branch
+state is published in `kernel/phase2/`.
+
+The most recent change of this kind: the **Phase 3 offline peer-route and PEX8747
+ACS/multicast scaffolding** and its `P3-AC1`..`P3-AC8` unit tests were described in an earlier
+revision of this document as *approved, not committed*. They have since landed as three commits
+on `antigravity/m10-phase2-multidie` and are exported here:
+
+| Commit | What it adds |
+|---|---|
+| `be26bbd` | Phase 3 (Maxwell peer PTE): bounds-checked 4 KiB peer VRAM and PeerWindow mapping |
+| `14ad4f7` | Phase 3 (peer routes): route-record, crash-journal, lease and mailbox lifecycle engine |
+| `c9739a7` | Phase 3 (PEX8747): opt-in ACS relax and sub-1 TiB multicast lifecycle |
+
+Four review commits followed them on the same branch and are also exported: `13b6b1c` (bound the
+owner drain at unload with a timeout and a warning), `89ca6c4` (`READ_ONCE`/`WRITE_ONCE` on every
+`runtime_parked` access), `10a1f0b` (drop `-Wno-format` from the offline AER build) and `a8e43af`
+(make the offline AER gate pass under gcc as well as clang). The specification and validation
+matrix remain in `docs/10-…` and `docs/11-…`; the code is now in `kernel/phase2/`.
 
 Three items that were outstanding when this export was first assembled have since landed and are
 reflected here:
@@ -179,13 +198,22 @@ git checkout f002da37b2975830c6b7dabfac14ca219a631558   # the fork point
 cp -R /path/to/NVMax/driver/src/. src/          # Rust driver delta
 cp -R /path/to/NVMax/kernel/. kernel-open/      # C shim delta (main line)
 
-# Phase 2 hardening is a separate branch; expect conflicts, see kernel/README.md
+# Phase 2 + Phase 3 is a separate branch; expect conflicts, see kernel/README.md
 git apply /path/to/NVMax/kernel/phase2/phase2.patch
 ```
 
+`phase2.patch` is the **cumulative** diff from the Phase 2 branch base `017928b` to `a8e43af`, so
+it carries the Phase 2 deltas, the three Phase 3 commits and the four review commits in one patch
+(22 files). `kernel/phase2/` publishes the same 22 files at their `a8e43af` content under upstream
+paths — including Rust under `kernel/phase2/src/`, because Phase 3 is not kernel-only. The files
+and the patch are generated from the same commit range, so they cannot disagree.
+
 The patches in `driver/patches/` are **not** add-ons to the state above. Each is a diff between two
 commits on its own line, and `0001` — the one carrying the Maxwell interrupt-service guard — does
-not apply to it:
+not apply to it. **The results below were verified against a full checkout at the exported tip
+`2e1ff2f`, not against the fork-point-plus-`cp` tree above** — `0002` touches `tests/` and
+`tools/`, which the `cp` procedure does not update, so it applies cleanly in one tree and fails in
+the other:
 
 ```sh
 # 0001 + 0002 belong to a tree at af9af16, applied in that order:
@@ -202,3 +230,41 @@ git apply --include='src/nvidia/src/rmapi/*' /path/to/NVMax/driver/patches/0003-
 
 `tools/` mirrors the upstream `tools/` layout and can be copied over it directly;
 `tools/capture/` and `tools/identity-trial/` are additions.
+
+## 10. How this snapshot is maintained
+
+This repository is a **published snapshot**, not the working repository. The crew's development
+history lives in a private Forgejo repository; what appears here is re-extracted from it. The pin
+table in §2 is the contract: every area records the exact commit it was extracted from, so a
+reader can tell precisely which committed state they are looking at.
+
+**The refresh trigger is a number, not a memory.** For each area:
+
+```sh
+git -C <working-repo> rev-list --count <pinned-commit>..<branch-tip>
+git -C <working-repo> diff --name-only <pinned-commit> <branch-tip> -- <area-path>
+```
+
+A refresh is due when **any area is 5 or more commits behind** its branch tip. Landing a phase is
+also a reason to refresh, regardless of the count, because the docs describe what has and has not
+been committed.
+
+**A refresh is a script, not a hand procedure.** The extraction rule is mechanical — *the files
+that differ between the fork point and the chosen tip*, per area — so it is implemented as a
+script that:
+
+1. verifies that the pins it holds still match the pin table in this document, and refuses to run
+   if the two disagree;
+2. re-extracts every area at the current tips, updating only files that are already exported and
+   **reporting** rather than silently adding anything new, so `tools/` curation stays a human
+   decision;
+3. regenerates `kernel/phase2/phase2.patch` and the phase2 file set from the same commit range;
+4. refuses outright to write any path on the §5 exclusion list;
+5. never pushes. Publishing is a separate, deliberate act.
+
+What the script cannot do is write prose. After every extraction the pin table, the lineage list,
+the READMEs and any measured figures in `docs/` are updated by hand, the tree is swept for
+credentials and private addresses, and the diff is reviewed before it is committed.
+
+The script itself is **deliberately not published here**: it operates against the private working
+repository and its remotes, which are not part of this snapshot.

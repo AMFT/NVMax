@@ -19,7 +19,7 @@ The M10 is cheap, plentiful, and almost entirely unsupported by modern open driv
 
 ## Status
 
-Active reverse-engineering and bring-up (December 2026). The driver boots the card and submits work; a graphics completion-semaphore stall is under active investigation with paired stock-vs-custom captures. The C kernel shim carries hardened teardown/recovery paths (pending-transaction drain, per-die bus-reset fencing, module-ownership invariants) verified by 1,000+ offline checks. See `docs/` for the findings as they land.
+Active reverse-engineering and bring-up (December 2026). The driver boots the card and submits work; a graphics completion-semaphore stall is under active investigation with paired stock-vs-custom captures. The C kernel shim carries hardened teardown/recovery paths (pending-transaction drain, per-die bus-reset fencing, module-ownership invariants), and a Phase 3 peer-to-peer layer (bounds-checked peer PTE mapping, route records with a crash journal, and opt-in PEX8747 ACS relax) is committed on its own branch. Both are covered by an offline suite of **1,178 checks** measured at the published pin — 926 in the AER suite plus 252 host PCI fixture checks — none of which touches hardware. See `docs/` for the findings as they land.
 
 ## Layout
 

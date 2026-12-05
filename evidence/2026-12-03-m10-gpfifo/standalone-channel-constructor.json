@@ -1,0 +1,60 @@
+[
+  {
+    "chip": "0000:44:00.0",
+    "trial": "20261203-221400-2442400",
+    "commit": "7cccc21",
+    "gate_checks": 37,
+    "channel_allocation": [
+      "alloc-out cls=0xa16f root=0xc1d00001 parent=0x5c000015 handle=0x5c000019 status=0x56 size=0"
+    ],
+    "cuda": [
+      "cuCtxCreate: CUDA status 801"
+    ],
+    "notes": [
+      [
+        "4d55000e",
+        "1000fee0"
+      ],
+      [
+        "4d55000f",
+        "00000000"
+      ]
+    ],
+    "module_removed": true,
+    "clean_unload_marker": false,
+    "host_driver_restored": {
+      "0000:44:00.0": true
+    }
+  },
+  {
+    "chip": "0000:44:00.0",
+    "trial": "20261203-222731-2473654",
+    "commit": "7c1db3f",
+    "gate_checks": 37,
+    "channel_allocation": [
+      "alloc-out cls=0xa16f root=0xc1d00001 parent=0x5c000015 handle=0x5c000019 status=0x40 size=0"
+    ],
+    "cuda": [
+      "cuCtxCreate: CUDA status 401"
+    ],
+    "notes": [
+      [
+        "4d55000e",
+        "1000fee0"
+      ],
+      [
+        "4d55000f",
+        "00000000"
+      ],
+      [
+        "4d550010",
+        "00000200"
+      ]
+    ],
+    "module_removed": true,
+    "clean_unload_marker": false,
+    "host_driver_restored": {
+      "0000:44:00.0": true
+    }
+  }
+]

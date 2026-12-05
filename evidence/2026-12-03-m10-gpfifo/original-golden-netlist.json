@@ -1,0 +1,97 @@
+{
+  "trace_sha256": "1589ff6af331bbba4b566c9188241beaf52f89ceeedcf235c181f6b846b94a23",
+  "mailboxes": [
+    {
+      "method": 16,
+      "line": 319713,
+      "data": "0x0",
+      "reads": [
+        0,
+        0,
+        0,
+        108800
+      ]
+    },
+    {
+      "method": 3,
+      "line": 704636,
+      "data": "0x801ff560",
+      "reads": [
+        16
+      ]
+    },
+    {
+      "method": 9,
+      "line": 709144,
+      "data": "0x801ff560",
+      "reads": [
+        16,
+        16,
+        16,
+        16,
+        1
+      ]
+    }
+  ],
+  "global_buffers": {
+    "bundle_va": "0x10001d000",
+    "bundle_bytes": 12288,
+    "page_pool_va": "0x1000a0000",
+    "attribute_va": "0x100200000"
+  },
+  "final_context_pointer": {
+    "first_line": 709136,
+    "last_line": 709139,
+    "aperture_offset": "0x1e3210",
+    "virtual_address": "0x100001000"
+  },
+  "save_remap": {
+    "changed_slots": 27,
+    "restored": true,
+    "header_word_offsets": [
+      28,
+      32,
+      40,
+      44,
+      160,
+      164,
+      168
+    ],
+    "header_alias_matches_pre_save_page": true
+  },
+  "context": {
+    "contiguous_sha256": "64a5b674752373c1d19efe5af54aeea567b6825fd3c323d4984b478796818a11",
+    "expected": 440,
+    "observed": 3281,
+    "equal": false,
+    "ordered_prefix": 440,
+    "extra_if_at_most_four": null
+  },
+  "bundle": {
+    "contiguous_sha256": "d24bc9f343d657df9dcda3c4f3d7deef38d93760a44a753299566d97415d025f",
+    "expected": 923,
+    "observed": 923,
+    "equal": true,
+    "ordered_prefix": 923,
+    "extra_if_at_most_four": []
+  },
+  "methods": {
+    "contiguous_sha256": "2bf7211bb9d96839df345123da52bcef70dbff1473296e226d01c15b9535c83e",
+    "expected": 1285,
+    "observed": 1287,
+    "equal": false,
+    "ordered_prefix": 1285,
+    "extra_if_at_most_four": [
+      [
+        1285,
+        218402861,
+        0
+      ],
+      [
+        1286,
+        218468397,
+        0
+      ]
+    ]
+  }
+}

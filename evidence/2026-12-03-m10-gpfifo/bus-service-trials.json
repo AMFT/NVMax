@@ -1,0 +1,173 @@
+{
+  "before_ack": {
+    "revision": "83a3a12",
+    "trial": "20261204-090537-3257372",
+    "gpu": "0000:44:00.0",
+    "client": "cuCtxCreate: CUDA status 801",
+    "temperature": "temperature_c=35",
+    "register_channel": [
+      "channel-window channel=0x5c000019 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c00001e base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c000022 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c000026 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c00002a base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c00002e base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c000032 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c000036 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c00003b base=0 length=0 rc=0 status=0",
+      "channel-window channel=0x5c00003e base=0 length=0 rc=0 status=0",
+      "channel-window channel=0x5c000041 base=0 length=0 rc=0 status=0",
+      "channel-window channel=0x5c000044 base=0 length=0 rc=0 status=0"
+    ],
+    "last_runtime_errors": [
+      "RM_CONTROL cmd=0x503c0102 status=0x56",
+      "RM_CONTROL cmd=0x20801702 status=0x56",
+      "RM_CONTROL cmd=0x2080200a status=0x56",
+      "RM_CONTROL cmd=0x83de0309 status=0x56",
+      "RM_CONTROL cmd=0x801909 status=0x56"
+    ],
+    "idle_release": [
+      "fffffff0"
+    ],
+    "guest_run_rc": 1,
+    "timed_out": false,
+    "rmmod_ok": true,
+    "restored_to_nvidia": {
+      "0000:44:00.0": true
+    },
+    "calls": [
+      {
+        "tid": 265,
+        "leader": true,
+        "command": "0x21",
+        "status": "0",
+        "count": 24
+      },
+      {
+        "tid": 265,
+        "leader": true,
+        "command": "0x20801702",
+        "status": "0x56",
+        "count": 22
+      },
+      {
+        "tid": 265,
+        "leader": true,
+        "command": "0x2080200a",
+        "status": "0x56",
+        "count": 1
+      },
+      {
+        "tid": 265,
+        "leader": true,
+        "command": "0x83de0309",
+        "status": "0x56",
+        "count": 1
+      },
+      {
+        "tid": 265,
+        "leader": true,
+        "command": "0x801909",
+        "status": "0x56",
+        "count": 1
+      }
+    ],
+    "stall": {
+      "10000000": 22
+    },
+    "nonstall": {
+      "00000000": 22
+    },
+    "bus_notes": {
+      "0020": {
+        "00000004": 22
+      },
+      "0021": {
+        "8c0001fe": 22
+      },
+      "0022": {
+        "8010eb17": 22
+      },
+      "0023": {
+        "80000099": 22
+      }
+    }
+  },
+  "ack": {
+    "revision": "d255cb9",
+    "trial": "20261204-091055-3266916",
+    "gpu": "0000:44:00.0",
+    "client": "",
+    "temperature": "temperature_c=34",
+    "register_channel": [
+      "channel-window channel=0x5c000019 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c00001e base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c000022 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c000026 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c00002a base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c00002e base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c000032 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c000036 base=0x400200000 length=0x1b8000 rc=0 status=0",
+      "channel-window channel=0x5c00003b base=0 length=0 rc=0 status=0",
+      "channel-window channel=0x5c00003e base=0 length=0 rc=0 status=0",
+      "channel-window channel=0x5c000041 base=0 length=0 rc=0 status=0",
+      "channel-window channel=0x5c000044 base=0 length=0 rc=0 status=0"
+    ],
+    "last_runtime_errors": [
+      "RM_CONTROL cmd=0x2080012f status=0x56",
+      "RM_CONTROL cmd=0x2080220c status=0x56",
+      "RM_CONTROL cmd=0x20808162 status=0x56",
+      "RM_CONTROL cmd=0x2080182b status=0x56",
+      "RM_CONTROL cmd=0x503c0102 status=0x56"
+    ],
+    "idle_release": [],
+    "guest_run_rc": null,
+    "timed_out": true,
+    "rmmod_ok": false,
+    "restored_to_nvidia": {
+      "0000:44:00.0": true
+    },
+    "calls": [
+      {
+        "tid": 265,
+        "leader": true,
+        "command": "0x21",
+        "status": "0",
+        "count": 11
+      },
+      {
+        "tid": 265,
+        "leader": true,
+        "command": "0x20801702",
+        "status": "0",
+        "count": 25
+      }
+    ],
+    "stall": {
+      "10000000": 25
+    },
+    "nonstall": {
+      "00000000": 25
+    },
+    "bus_notes": {
+      "0020": {
+        "00000004": 25
+      },
+      "0021": {
+        "8c0001fe": 25
+      },
+      "0022": {
+        "8010eb17": 25
+      },
+      "0023": {
+        "80000099": 25
+      },
+      "0030": {
+        "00000000": 25
+      },
+      "0031": {
+        "00000000": 25
+      }
+    }
+  }
+}

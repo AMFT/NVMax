@@ -1,0 +1,26 @@
+{
+  "trial": "20261204-100339-3352197",
+  "revision": "b66c28a",
+  "gpu": "0000:44:00.0",
+  "tlb_poll_notes": [
+    "4d541001 00208000"
+  ],
+  "prelaunch": {
+    "upload": {
+      "words": 64,
+      "zeros": 64,
+      "matched_expected": 0
+    },
+    "fill": {
+      "words": 64,
+      "zeros": 64,
+      "matched_expected": 0
+    }
+  },
+  "last_client_marker": "cuda enter cuCtxSynchronize",
+  "timed_out": true,
+  "rmmod_ok": false,
+  "restored_to_nvidia": {
+    "0000:44:00.0": true
+  }
+}

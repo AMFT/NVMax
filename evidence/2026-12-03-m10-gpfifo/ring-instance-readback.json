@@ -1,0 +1,74 @@
+[
+  {
+    "handle": "0x5c000019",
+    "ring_va": "0x200000000",
+    "entries": 1024,
+    "userd_vram": "0x1fb393000"
+  },
+  {
+    "handle": "0x5c00001e",
+    "ring_va": "0x200020000",
+    "entries": 1024,
+    "userd_vram": "0x1fb393200"
+  },
+  {
+    "handle": "0x5c000022",
+    "ring_va": "0x200040000",
+    "entries": 1024,
+    "userd_vram": "0x1fb393400"
+  },
+  {
+    "handle": "0x5c000026",
+    "ring_va": "0x200060000",
+    "entries": 1024,
+    "userd_vram": "0x1fb393600"
+  },
+  {
+    "handle": "0x5c00002a",
+    "ring_va": "0x200080000",
+    "entries": 1024,
+    "userd_vram": "0x1fb393800"
+  },
+  {
+    "handle": "0x5c00002e",
+    "ring_va": "0x2000a0000",
+    "entries": 1024,
+    "userd_vram": "0x1fb393a00"
+  },
+  {
+    "handle": "0x5c000032",
+    "ring_va": "0x2000c0000",
+    "entries": 1024,
+    "userd_vram": "0x1fb393c00"
+  },
+  {
+    "handle": "0x5c000036",
+    "ring_va": "0x2000e0000",
+    "entries": 1024,
+    "userd_vram": "0x1fb393e00"
+  },
+  {
+    "handle": "0x5c00003b",
+    "ring_va": "0x200100000",
+    "entries": 1024,
+    "userd_vram": "0x1fb394000"
+  },
+  {
+    "handle": "0x5c00003e",
+    "ring_va": "0x200120000",
+    "entries": 1024,
+    "userd_vram": "0x1fb394200"
+  },
+  {
+    "handle": "0x5c000041",
+    "ring_va": "0x200140000",
+    "entries": 1024,
+    "userd_vram": "0x1fb394400"
+  },
+  {
+    "handle": "0x5c000044",
+    "ring_va": "0x200160000",
+    "entries": 1024,
+    "userd_vram": "0x1fb394600"
+  }
+]

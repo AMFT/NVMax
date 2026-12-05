@@ -1,0 +1,98 @@
+{
+  "stock": {
+    "client_sha256": "94d6c45665c3dc4851592de1e7514851b58dd0c2e66704b484e73272473197d1",
+    "first_seven_graphics_pushbuffers": {
+      "0": {
+        "gpu_va": "200180000",
+        "words": 173,
+        "sha256": "3fdc723a25b8be937bd2c1bed10b5a509e48e8181cff104023dc9d3de5cf6179"
+      },
+      "1": {
+        "gpu_va": "200180300",
+        "words": 7,
+        "sha256": "707dd2359ad550621a910b9cb6e839d301bd025a1bb3be20d26822e170d22c42"
+      },
+      "2": {
+        "gpu_va": "200180380",
+        "words": 46,
+        "sha256": "1016e20dd6beda8037288c9ab906d695f79c9e862287ad3a11692d16e350d49d"
+      },
+      "3": {
+        "gpu_va": "200180480",
+        "words": 7,
+        "sha256": "e13dd48c78e2187adc3d466d004ae276627fda286c125c89b999b648510fddcc"
+      },
+      "4": {
+        "gpu_va": "200180500",
+        "words": 7,
+        "sha256": "b2984e16767d5aee1af1f971b421242a3395b1cb8f9f23f1eef10f3bd38058e2"
+      },
+      "5": {
+        "gpu_va": "200180580",
+        "words": 46,
+        "sha256": "1239726871849f5876a24a6b607a250039ab47cae09c981fec0ba7c30c82889c"
+      },
+      "6": {
+        "gpu_va": "200180680",
+        "words": 7,
+        "sha256": "616eb7269fec5662e3a8aab2509183cc221712ef76bf2e4a6f467b0da968121d"
+      }
+    },
+    "cpu_visible_semaphores": [
+      "SEM after_context ff70=00000058 fff0=00000033",
+      "SEM before_launch ff70=00000059 fff0=00000037",
+      "SEM after_launch ff70=00000059 fff0=00000038",
+      "SEM before_sync ff70=00000059 fff0=00000038",
+      "SEM after_sync ff70=00000059 fff0=00000038",
+      "SEM after_download ff70=0000005a fff0=00000038"
+    ]
+  },
+  "standalone": {
+    "client_sha256": "90bdec6234284bdef01ad5f2377dd13a12bb01c6b857ff274cc1609d2fe62a6c",
+    "first_seven_graphics_pushbuffers": {
+      "0": {
+        "gpu_va": "200180000",
+        "words": 173,
+        "sha256": "3fdc723a25b8be937bd2c1bed10b5a509e48e8181cff104023dc9d3de5cf6179"
+      },
+      "1": {
+        "gpu_va": "200180300",
+        "words": 7,
+        "sha256": "707dd2359ad550621a910b9cb6e839d301bd025a1bb3be20d26822e170d22c42"
+      },
+      "2": {
+        "gpu_va": "200180380",
+        "words": 46,
+        "sha256": "1016e20dd6beda8037288c9ab906d695f79c9e862287ad3a11692d16e350d49d"
+      },
+      "3": {
+        "gpu_va": "200180480",
+        "words": 7,
+        "sha256": "e13dd48c78e2187adc3d466d004ae276627fda286c125c89b999b648510fddcc"
+      },
+      "4": {
+        "gpu_va": "200180500",
+        "words": 7,
+        "sha256": "b2984e16767d5aee1af1f971b421242a3395b1cb8f9f23f1eef10f3bd38058e2"
+      },
+      "5": {
+        "gpu_va": "200180580",
+        "words": 46,
+        "sha256": "1239726871849f5876a24a6b607a250039ab47cae09c981fec0ba7c30c82889c"
+      },
+      "6": {
+        "gpu_va": "200180680",
+        "words": 7,
+        "sha256": "616eb7269fec5662e3a8aab2509183cc221712ef76bf2e4a6f467b0da968121d"
+      }
+    },
+    "cpu_visible_semaphores": [
+      "SEM after_context ff70=00000001 fff0=00000000",
+      "SEM before_launch ff70=00000001 fff0=00000000",
+      "SEM after_launch ff70=00000001 fff0=00000000",
+      "SEM before_sync ff70=00000001 fff0=00000000",
+      "SEM after_sync ff70=00000001 fff0=00000000",
+      "SEM after_download ff70=00000001 fff0=00000000"
+    ]
+  }
+}

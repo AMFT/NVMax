@@ -1,0 +1,14 @@
+[
+  {
+    "trigger": "0x80000001",
+    "preceding_directory_low_nibble": "0x0",
+    "following_status": "0x208000",
+    "count": 55
+  },
+  {
+    "trigger": "0x80000005",
+    "preceding_directory_low_nibble": "0x0",
+    "following_status": "0x208000",
+    "count": 73
+  }
+]

@@ -1,0 +1,39 @@
+{
+  "revision": "7e66b0a",
+  "trial": "20261204-083540-3210186",
+  "gpu": "0000:44:00.0",
+  "client": "cuCtxCreate: CUDA status 801",
+  "temperature": "temperature_c=34",
+  "register_channel": [
+    "channel-window channel=0x5c000019 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c00001e base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c000022 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c000026 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c00002a base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c00002e base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c000032 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c000036 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c00003b base=0 length=0 rc=0 status=0",
+    "channel-window channel=0x5c00003e base=0 length=0 rc=0 status=0",
+    "channel-window channel=0x5c000041 base=0 length=0 rc=0 status=0",
+    "channel-window channel=0x5c000044 base=0 length=0 rc=0 status=0"
+  ],
+  "last_runtime_errors": [
+    "RM_CONTROL cmd=0x503c0102 status=0x56",
+    "RM_CONTROL cmd=0x20801702 status=0x56",
+    "RM_CONTROL cmd=0x2080200a status=0x56",
+    "RM_CONTROL cmd=0x83de0309 status=0x56",
+    "RM_CONTROL cmd=0x801909 status=0x56"
+  ],
+  "idle_release": [
+    "fffffff0"
+  ],
+  "guest_run_rc": 1,
+  "timed_out": false,
+  "rmmod_ok": true,
+  "restored_to_nvidia": {
+    "0000:44:00.0": true
+  },
+  "streaming_mask": "0xffffffffff",
+  "previous_map_failure_observed": false
+}

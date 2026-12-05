@@ -1,0 +1,36 @@
+{
+  "commit": "c69a422",
+  "trial": "20261204-070422-3097701",
+  "bdf": "0000:44:00.0",
+  "temperature_c": 34,
+  "cuda": "cuCtxCreate: CUDA status 801",
+  "kernel_launched": false,
+  "verified_words": 0,
+  "context_destroyed": false,
+  "bringup_notes": [
+    {
+      "code": "0x4d470020",
+      "value": "0x00000001"
+    },
+    {
+      "code": "0x4d470021",
+      "value": "0x00000001"
+    },
+    {
+      "code": "0x4d470022",
+      "value": "0x000018bb"
+    },
+    {
+      "code": "0x4d470023",
+      "value": "0x00000000"
+    }
+  ],
+  "compute_class_query": "out seq=64 cmd=0x906f0101 status=0 size=16 bytes=1a00005cc0b00000c0b0000001000000",
+  "last_allocation_failure": "RM_ALLOC class=0xb0b5 status=0x56",
+  "timed_out": false,
+  "guest_run_rc": 1,
+  "rmmod_ok": true,
+  "restored_to_nvidia": {
+    "0000:44:00.0": true
+  }
+}

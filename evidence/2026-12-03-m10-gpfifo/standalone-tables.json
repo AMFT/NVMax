@@ -1,0 +1,18 @@
+{
+  "trial": "20261203-212237-2351237",
+  "source_commit": "3c8e108",
+  "host_bdf": "0000:44:00.0",
+  "guest_bdf": "0000:01:00.0",
+  "preflight_celsius": 35,
+  "validation_groups_passed": 37,
+  "private_table_readback": {"note": "0x4d550001", "value": "0x00000103", "matched": 259, "published_to_hardware": false},
+  "channel_class": "0xa16f",
+  "channel_allocation_status": "0x56",
+  "cuCtxCreate_status": 801,
+  "kernel_launched": false,
+  "verified_words": 0,
+  "context_created": false,
+  "rmmod_ok": true,
+  "runner_clean_unload": false,
+  "restored_to_nvidia": true
+}

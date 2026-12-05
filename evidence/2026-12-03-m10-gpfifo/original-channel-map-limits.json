@@ -1,0 +1,120 @@
+{
+  "fixture": "GM107 ChannelSequence with modeled USERD slab; inherited memory fixture omits KernelBus StateInitLocked and PostLoad",
+  "handle_class": "0xa16f",
+  "offset": 0,
+  "length": 512,
+  "cases": [
+    {
+      "parent": "device",
+      "descriptor": "device",
+      "flags": "0x0",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "device",
+      "descriptor": "device",
+      "flags": "0xc0000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "device",
+      "descriptor": "device",
+      "flags": "0xc8000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "device",
+      "descriptor": "device",
+      "flags": "0x8000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "device",
+      "descriptor": "control",
+      "flags": "0x0",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "device",
+      "descriptor": "control",
+      "flags": "0xc0000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "device",
+      "descriptor": "control",
+      "flags": "0xc8000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "device",
+      "descriptor": "control",
+      "flags": "0x8000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "subdevice",
+      "descriptor": "device",
+      "flags": "0x0",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "subdevice",
+      "descriptor": "device",
+      "flags": "0xc0000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "subdevice",
+      "descriptor": "device",
+      "flags": "0xc8000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "subdevice",
+      "descriptor": "device",
+      "flags": "0x8000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "subdevice",
+      "descriptor": "control",
+      "flags": "0x0",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "subdevice",
+      "descriptor": "control",
+      "flags": "0xc0000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "subdevice",
+      "descriptor": "control",
+      "flags": "0xc8000",
+      "status": "0x20",
+      "address": "0x0"
+    },
+    {
+      "parent": "subdevice",
+      "descriptor": "control",
+      "flags": "0x8000",
+      "status": "0x20",
+      "address": "0x0"
+    }
+  ]
+}

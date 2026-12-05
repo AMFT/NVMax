@@ -1,0 +1,266 @@
+{
+  "original_rm_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "source": "offline original RM replay",
+  "display_phase": "posted",
+  "observations": [
+    {
+      "command": "0x801909",
+      "input": "01",
+      "status": "0x0",
+      "output": "01",
+      "reads": [],
+      "writes": [],
+      "device": "A",
+      "policy_results": [
+        [
+          "present",
+          "0x0"
+        ],
+        [
+          "install",
+          "0x0"
+        ],
+        [
+          "apply",
+          "0x56"
+        ]
+      ],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm",
+        "_nv050389rm",
+        "_nv050538rm",
+        "_nv050510rm",
+        "_nv050526rm"
+      ],
+      "device_refs": 1,
+      "perf_refs": 1
+    },
+    {
+      "command": "0x801909",
+      "input": "01",
+      "status": "0x0",
+      "output": "01",
+      "reads": [],
+      "writes": [],
+      "device": "A",
+      "policy_results": [],
+      "internal_policy_calls": [],
+      "device_refs": 2,
+      "perf_refs": 1
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x0",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "device": "A",
+      "policy_results": [],
+      "internal_policy_calls": [],
+      "device_refs": 1,
+      "perf_refs": 1
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x0",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "device": "A",
+      "policy_results": [
+        [
+          "present",
+          "0x0"
+        ]
+      ],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm",
+        "_nv050389rm",
+        "_nv050538rm"
+      ],
+      "device_refs": 0,
+      "perf_refs": 0
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x3f",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "device": "A",
+      "policy_results": [],
+      "internal_policy_calls": [],
+      "device_refs": 0,
+      "perf_refs": 0
+    },
+    {
+      "command": "0x801909",
+      "input": "01",
+      "status": "0x0",
+      "output": "01",
+      "reads": [],
+      "writes": [],
+      "device": "A",
+      "policy_results": [
+        [
+          "present",
+          "0x0"
+        ],
+        [
+          "install",
+          "0x0"
+        ],
+        [
+          "apply",
+          "0x56"
+        ]
+      ],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm",
+        "_nv050389rm",
+        "_nv050538rm",
+        "_nv050510rm",
+        "_nv050526rm"
+      ],
+      "device_refs": 1,
+      "perf_refs": 1
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x3f",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "device": "B",
+      "policy_results": [],
+      "internal_policy_calls": [],
+      "device_refs": 0,
+      "perf_refs": 1
+    },
+    {
+      "command": "0x801909",
+      "input": "01",
+      "status": "0x0",
+      "output": "01",
+      "reads": [],
+      "writes": [],
+      "device": "B",
+      "policy_results": [],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm"
+      ],
+      "device_refs": 1,
+      "perf_refs": 2
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x0",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "device": "A",
+      "policy_results": [],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm"
+      ],
+      "device_refs": 0,
+      "perf_refs": 1
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x0",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "device": "B",
+      "policy_results": [
+        [
+          "present",
+          "0x0"
+        ]
+      ],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm",
+        "_nv050389rm",
+        "_nv050538rm"
+      ],
+      "device_refs": 0,
+      "perf_refs": 0
+    },
+    {
+      "command": "0x801909",
+      "input": "01",
+      "status": "0x0",
+      "output": "01",
+      "reads": [],
+      "writes": [],
+      "device": "B",
+      "policy_results": [
+        [
+          "present",
+          "0x0"
+        ],
+        [
+          "install",
+          "0x0"
+        ],
+        [
+          "apply",
+          "0x56"
+        ]
+      ],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm",
+        "_nv050389rm",
+        "_nv050538rm",
+        "_nv050510rm",
+        "_nv050526rm"
+      ],
+      "device_refs": 1,
+      "perf_refs": 1
+    },
+    {
+      "command": "0x801909",
+      "input": "01",
+      "status": "0x0",
+      "output": "01",
+      "reads": [],
+      "writes": [],
+      "device": "B",
+      "policy_results": [],
+      "internal_policy_calls": [],
+      "device_refs": 2,
+      "perf_refs": 1
+    },
+    {
+      "command": "free",
+      "device": "B",
+      "status": "0x0",
+      "policy_results": [
+        [
+          "present",
+          "0x0"
+        ]
+      ],
+      "internal_policy_calls": [
+        "_nv014872rm",
+        "_nv050389rm",
+        "_nv050538rm"
+      ],
+      "perf_refs": 0
+    }
+  ]
+}

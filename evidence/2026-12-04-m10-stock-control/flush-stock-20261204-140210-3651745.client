@@ -1,0 +1,37 @@
+cuda enter cuInit
+cuda return cuInit status=0
+cuda enter cuDriverGetVersion
+cuda return cuDriverGetVersion status=0
+cuda enter cuDeviceGetByPCIBusId
+cuda return cuDeviceGetByPCIBusId status=0
+cuda enter cuCtxCreate
+STOCK phase=after_context command_ok=1 command=0507 flush=00048800 unit0=10053005/00000033/10053005 unit1=00102010/00000058/00102010
+cuda return cuCtxCreate status=0
+cuda enter cuModuleLoad
+cuda return cuModuleLoad status=0
+cuda enter cuModuleGetFunction
+cuda return cuModuleGetFunction status=0
+cuda enter cuMemAlloc
+cuda return cuMemAlloc status=0
+cuda enter cuMemsetD8
+cuda return cuMemsetD8 status=0
+cuda enter cuLaunchKernel
+STOCK phase=before_launch command_ok=1 command=0507 flush=00048800 unit0=10053005/00000037/10053005 unit1=00102010/00000059/00102010
+STOCK phase=after_launch command_ok=1 command=0507 flush=00048800 unit0=10053005/00000038/10053005 unit1=00102010/00000059/00102010
+cuda return cuLaunchKernel status=0
+cuda enter cuCtxSynchronize
+STOCK phase=before_sync command_ok=1 command=0507 flush=00048800 unit0=10053005/00000038/10053005 unit1=00102010/00000059/00102010
+STOCK phase=after_sync command_ok=1 command=0507 flush=00048800 unit0=10053005/00000038/10053005 unit1=00102010/00000059/00102010
+cuda return cuCtxSynchronize status=0
+cuda enter cuMemcpyDtoH
+STOCK phase=after_download command_ok=1 command=0507 flush=00048800 unit0=10053005/00000038/10053005 unit1=00102010/0000005a/00102010
+cuda return cuMemcpyDtoH status=0
+cuda readback seed=8675309 words=[00845fed, 9eb32654, 3ceaac9f, da2232c6, 7859b909, 17913f70, b5c885bb, 53000be2, f13f9225, 8f77186c, 2eae9ed7, cce6651e, 6a1deb41, 08557188, a78cf7f3, 45c47e3a, e3f3c47d, 812b4aa4, 1f62d0ef, be9a5756, 5cd1dd99, fa08a3c0, 98402a0b, 367fb072, d5b736b5, 73eebcfc, 11260327, af5d896e, 4e950fd1, eccc9618, 8a041c43, 2833e28a, c66b68cd, 65a2ef34, 03da757f, a111fba6, 3f4941e9, de80c850, 7cb84e9b, 1af7d4c2, b82f5b05, 5666214c, f59da7b7, 93d52dfe, 310cb421, cf443a68, 6d7380d3, 0cab071a, aae28d5d, 481a1384, e65199cf, 85896036, 23c0e679, c1f86ca0, 5f37f2eb, fd6f7952, 9ca6ff95, 3ade45dc, d815cc07, 764d524e, 1584d8b1, b3bc5ef8, 51eb2523, ef22ab6a]
+cuda comparison 64/64 matched
+cuda enter cuMemFree
+cuda return cuMemFree status=0
+cuda enter cuModuleUnload
+cuda return cuModuleUnload status=0
+cuda enter cuCtxDestroy
+cuda return cuCtxDestroy status=0
+{"passed":true,"driver_api_version":13000,"seed":8675309,"verified_words":64,"context_destroyed":true}

@@ -1,0 +1,147 @@
+{
+  "directory": "0x4880000",
+  "verified_ranges": [
+    [
+      "0x200000000",
+      "0x200180000"
+    ],
+    [
+      "0x200180000",
+      "0x202580000"
+    ],
+    [
+      "0x202580000",
+      "0x202680000"
+    ],
+    [
+      "0x202680000",
+      "0x202780000"
+    ],
+    [
+      "0x202780000",
+      "0x202880000"
+    ],
+    [
+      "0x202880000",
+      "0x202980000"
+    ],
+    [
+      "0x202980000",
+      "0x202a80000"
+    ],
+    [
+      "0x202aa0000",
+      "0x202ba0000"
+    ],
+    [
+      "0x202ba0000",
+      "0x202ca0000"
+    ],
+    [
+      "0x202ca0000",
+      "0x202d80000"
+    ],
+    [
+      "0x202ca0000",
+      "0x202da0000"
+    ]
+  ],
+  "rings": [
+    {
+      "handle": "0x5c000019",
+      "ring_va": "0x200000000",
+      "entries": 1024,
+      "userd_vram": "0x1fb393000",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c00001e",
+      "ring_va": "0x200020000",
+      "entries": 1024,
+      "userd_vram": "0x1fb393200",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c000022",
+      "ring_va": "0x200040000",
+      "entries": 1024,
+      "userd_vram": "0x1fb393400",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c000026",
+      "ring_va": "0x200060000",
+      "entries": 1024,
+      "userd_vram": "0x1fb393600",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c00002a",
+      "ring_va": "0x200080000",
+      "entries": 1024,
+      "userd_vram": "0x1fb393800",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c00002e",
+      "ring_va": "0x2000a0000",
+      "entries": 1024,
+      "userd_vram": "0x1fb393a00",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c000032",
+      "ring_va": "0x2000c0000",
+      "entries": 1024,
+      "userd_vram": "0x1fb393c00",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c000036",
+      "ring_va": "0x2000e0000",
+      "entries": 1024,
+      "userd_vram": "0x1fb393e00",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c00003b",
+      "ring_va": "0x200100000",
+      "entries": 1024,
+      "userd_vram": "0x1fb394000",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c00003e",
+      "ring_va": "0x200120000",
+      "entries": 1024,
+      "userd_vram": "0x1fb394200",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c000041",
+      "ring_va": "0x200140000",
+      "entries": 1024,
+      "userd_vram": "0x1fb394400",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    },
+    {
+      "handle": "0x5c000044",
+      "ring_va": "0x200160000",
+      "entries": 1024,
+      "userd_vram": "0x1fb394600",
+      "ring_bytes": 8192,
+      "contiguous_verified_bytes": 8192
+    }
+  ]
+}

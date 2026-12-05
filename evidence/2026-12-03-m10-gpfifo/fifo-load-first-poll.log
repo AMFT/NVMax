@@ -1,0 +1,44 @@
+[    8.377753] nvidia_rs 0000:01:00.0: bringup note 4d430012 b811312d
+[   15.935488] nvidia_rs 0000:01:00.0: bringup note 4d530010 b831316d
+[   15.935521] nvidia_rs 0000:01:00.0: bringup note 6f0012d0 00000000
+[   15.935523] nvidia_rs 0000:01:00.0: bringup note 6f002528 00000000
+[   15.935525] nvidia_rs 0000:01:00.0: bringup note 6f002140 00000000
+[   15.935527] nvidia_rs 0000:01:00.0: bringup note 6f0026a4 00004042
+[   15.935529] nvidia_rs 0000:01:00.0: bringup note 6f0026ac 00000100
+[   15.935531] nvidia_rs 0000:01:00.0: bringup note 6f002a04 bfffffff
+[   15.935533] nvidia_rs 0000:01:00.0: bringup note 6f04012c 0000ffff
+[   15.935535] nvidia_rs 0000:01:00.0: bringup note 6f04212c 0000ffff
+[   15.935537] nvidia_rs 0000:01:00.0: bringup note 6f040108 00000000
+[   15.935539] nvidia_rs 0000:01:00.0: bringup note 6f042108 00000000
+[   15.935540] nvidia_rs 0000:01:00.0: bringup note 6f040148 00000000
+[   15.935542] nvidia_rs 0000:01:00.0: bringup note 6f042148 00000000
+[   15.935544] nvidia_rs 0000:01:00.0: bringup note 6f040058 00000000
+[   15.935546] nvidia_rs 0000:01:00.0: bringup note 6f042058 00000000
+[   15.935548] nvidia_rs 0000:01:00.0: bringup note 6f04005c 00000000
+[   15.935550] nvidia_rs 0000:01:00.0: bringup note 6f04205c 00000000
+[   15.935552] nvidia_rs 0000:01:00.0: bringup note 6f04013c efeffeff
+[   15.935554] nvidia_rs 0000:01:00.0: bringup note 6f04213c efeffeff
+[   15.935556] nvidia_rs 0000:01:00.0: bringup note 6f04010c 00000000
+[   15.935558] nvidia_rs 0000:01:00.0: bringup note 6f04210c 00000000
+[   15.935560] nvidia_rs 0000:01:00.0: bringup note 6f04014c 00000000
+[   15.935561] nvidia_rs 0000:01:00.0: bringup note 6f04214c 00000000
+qemu-system-x86_64: vfio_err_notifier_handler(0000:44:00.0) Unrecoverable error detected. Please collect any data possible and then kill the guest
+qemu-system-x86_64: vfio_err_notifier_handler(0000:44:00.0) Unrecoverable error detected. Please collect any data possible and then kill the guest
+qemu-system-x86_64: vfio_err_notifier_handler(0000:44:00.0) Unrecoverable error detected. Please collect any data possible and then kill the guest
+qemu-system-x86_64: vfio_err_notifier_handler(0000:44:00.0) Unrecoverable error detected. Please collect any data possible and then kill the guest
+cuda enter cuInit
+cuda return cuInit status=0
+cuda enter cuDriverGetVersion
+cuda return cuDriverGetVersion status=0
+cuda enter cuDeviceGetByPCIBusId
+cuda return cuDeviceGetByPCIBusId status=0
+cuda enter cuCtxCreate
+Dec 04 12:21:50 prox kernel: pcieport 0000:40:02.0: AER: Uncorrectable (Fatal) error message received from 0000:40:02.0
+Dec 04 12:21:50 prox kernel: nvidia 0000:45:00.0: AER: can't recover (no error_detected callback)
+Dec 04 12:21:50 prox kernel: nvidia 0000:46:00.0: AER: can't recover (no error_detected callback)
+Dec 04 12:21:50 prox kernel: nvidia 0000:47:00.0: AER: can't recover (no error_detected callback)
+Dec 04 12:21:51 prox kernel: pcieport 0000:40:02.0: AER: Uncorrectable (Fatal) error message received from 0000:40:02.0
+Dec 04 12:21:51 prox kernel: nvidia 0000:45:00.0: AER: can't recover (no error_detected callback)
+Dec 04 12:21:51 prox kernel: nvidia 0000:46:00.0: AER: can't recover (no error_detected callback)
+Dec 04 12:21:51 prox kernel: nvidia 0000:47:00.0: AER: can't recover (no error_detected callback)
+the kernel log carries an error since 2026-12-04T12:21:29-06:00

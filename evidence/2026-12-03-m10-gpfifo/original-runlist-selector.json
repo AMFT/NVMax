@@ -1,0 +1,26 @@
+{
+  "selector": "_nv040411rm",
+  "lookup": "_nv040255rm",
+  "cases": [
+    {
+      "graphics": 0,
+      "runlist": 0,
+      "emit": 1
+    },
+    {
+      "graphics": 0,
+      "runlist": 4,
+      "emit": 0
+    },
+    {
+      "graphics": 4,
+      "runlist": 0,
+      "emit": 0
+    },
+    {
+      "graphics": 4,
+      "runlist": 4,
+      "emit": 1
+    }
+  ]
+}

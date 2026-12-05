@@ -1,0 +1,43 @@
+{
+  "revision": "07062b4",
+  "trial": "20261204-082942-3199027",
+  "gpu": "0000:44:00.0",
+  "client": "cuCtxCreate: CUDA status 1",
+  "temperature": "temperature_c=34",
+  "register_channel": [
+    "channel-window channel=0x5c000019 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c00001e base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c000022 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c000026 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c00002a base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c00002e base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c000032 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c000036 base=0x400200000 length=0x1b8000 rc=0 status=0",
+    "channel-window channel=0x5c00003b base=0 length=0 rc=0 status=0",
+    "channel-window channel=0x5c00003e base=0 length=0 rc=0 status=0",
+    "channel-window channel=0x5c000041 base=0 length=0 rc=0 status=0",
+    "channel-window channel=0x5c000044 base=0 length=0 rc=0 status=0"
+  ],
+  "last_runtime_errors": [
+    "RM_CONTROL cmd=0x2080182b status=0x56",
+    "RM_CONTROL cmd=0x503c0102 status=0x56",
+    "RM_CONTROL cmd=0x20801702 status=0x56",
+    "RM_CONTROL cmd=0x2080200a status=0x56",
+    "UVM cmd=0x21 rc=0 rmStatus=0x1f"
+  ],
+  "idle_release": [
+    "fffffff0"
+  ],
+  "guest_run_rc": null,
+  "timed_out": false,
+  "rmmod_ok": true,
+  "restored_to_nvidia": {
+    "0000:44:00.0": true
+  },
+  "dma_diagnostics": [
+    "nvidia_rs 0000:01:00.0: Maxwell UVM owner DMA mask=0xffffffff",
+    "nvidia_rs 0000:01:00.0: Maxwell UVM RAM mapping requires DMA sync: cpu=0x102e47000 device=0x000000007bde5000",
+    "nvidia_rs: UVM backing source=user-pinned page_index=0 pages=256",
+    "nvidia_rs: rt UVM cmd=0x21 rc=0 rmStatus=0x1f a0=0x202880000 a1=0x100000"
+  ]
+}

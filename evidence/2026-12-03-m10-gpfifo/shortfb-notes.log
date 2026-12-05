@@ -1,0 +1,18 @@
+[   16.306410] nvidia_rs 0000:01:00.0: bringup note 6f002a04 800003ff
+[   16.306412] nvidia_rs 0000:01:00.0: bringup note 6f04012c 0000ffff
+[   16.306414] nvidia_rs 0000:01:00.0: bringup note 6f04212c 0000ffff
+[   16.306415] nvidia_rs 0000:01:00.0: bringup note 6f040108 00000000
+[   16.306417] nvidia_rs 0000:01:00.0: bringup note 6f042108 00000000
+[   41.326690] nvidia_rs 0000:01:00.0: bringup note 4d4a0000 00000018
+[   41.326694] nvidia_rs 0000:01:00.0: bringup note 4d4a0001 01000000
+[   41.327299] nvidia_rs 0000:01:00.0: bringup note 4d4a0002 00000001
+[   41.327474] nvidia_rs 0000:01:00.0: bringup note 4d510001 0019400b
+[   41.327476] nvidia_rs 0000:01:00.0: bringup note 4d510002 bad0fb6d
+[   41.327477] nvidia_rs 0000:01:00.0: bringup note 4d510003 bad0fb6e
+[   41.327479] nvidia_rs 0000:01:00.0: bringup note 4d490010 50000000
+[   41.327481] nvidia_rs 0000:01:00.0: bringup note 4d490011 40000000
+in seq=135 cmd=0x20801702 status=0 size=4 bytes=ffffffff
+out seq=135 cmd=0x20801702 status=0x56 size=4 bytes=ffffffff
+in seq=162 cmd=0x20801702 status=0 size=4 bytes=ffffffff
+out seq=162 cmd=0x20801702 status=0x56 size=4 bytes=ffffffff
+{"timed_out": true, "qemu_rc": null, "guest_run_rc": null, "rmmod_ok": false, "restored_to_nvidia": {"0000:44:00.0": true}}

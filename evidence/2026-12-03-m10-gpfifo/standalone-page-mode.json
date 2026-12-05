@@ -1,0 +1,182 @@
+[
+  {
+    "trial": "20261203-215635-2409604",
+    "source_commit": "1307ffa",
+    "validation_checks": 37,
+    "cuda": [
+      "cuInit: CUDA status 100"
+    ],
+    "probe_notes": [
+      {
+        "code": "0x4d550001",
+        "value": "0x00000103"
+      },
+      {
+        "code": "0x4d550002",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550003",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550004",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550007",
+        "value": "0x6d31a075"
+      },
+      {
+        "code": "0x4d550008",
+        "value": "0x6d31a075"
+      },
+      {
+        "code": "0x4d550009",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d55000a",
+        "value": "0xbad0ac14"
+      },
+      {
+        "code": "0x4d550005",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550006",
+        "value": "0x00000025"
+      }
+    ],
+    "rmmod_ok": true,
+    "clean_unload": false,
+    "restored": {
+      "0000:44:00.0": true
+    },
+    "suite_result": null
+  },
+  {
+    "trial": "20261203-220119-2419485",
+    "source_commit": "39be542",
+    "validation_checks": 37,
+    "cuda": [
+      "cuInit: CUDA status 100"
+    ],
+    "probe_notes": [
+      {
+        "code": "0x4d550001",
+        "value": "0x00000103"
+      },
+      {
+        "code": "0x4d550002",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550003",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550004",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550005",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550006",
+        "value": "0x00000017"
+      }
+    ],
+    "rmmod_ok": true,
+    "clean_unload": false,
+    "restored": {
+      "0000:44:00.0": true
+    },
+    "suite_result": null
+  },
+  {
+    "trial": "20261203-220640-2430013",
+    "source_commit": "b51acf6",
+    "validation_checks": 37,
+    "cuda": [
+      "cuCtxCreate: CUDA status 801"
+    ],
+    "probe_notes": [
+      {
+        "code": "0x4d550001",
+        "value": "0x00000103"
+      },
+      {
+        "code": "0x4d550002",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550003",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d550004",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d55000b",
+        "value": "0x40000000"
+      },
+      {
+        "code": "0x4d55000c",
+        "value": "0x00208001"
+      },
+      {
+        "code": "0x4d55000d",
+        "value": "0x3f800ff3"
+      },
+      {
+        "code": "0x4d550007",
+        "value": "0x6d31a075"
+      },
+      {
+        "code": "0x4d550008",
+        "value": "0x6d31a075"
+      },
+      {
+        "code": "0x4d550009",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d55000a",
+        "value": "0x6d31a075"
+      },
+      {
+        "code": "0x4d550007",
+        "value": "0x92ce5f8a"
+      },
+      {
+        "code": "0x4d550008",
+        "value": "0x92ce5f8a"
+      },
+      {
+        "code": "0x4d550009",
+        "value": "0x00000000"
+      },
+      {
+        "code": "0x4d55000a",
+        "value": "0x92ce5f8a"
+      },
+      {
+        "code": "0x4d550005",
+        "value": "0x00000002"
+      },
+      {
+        "code": "0x4d550006",
+        "value": "0x00000000"
+      }
+    ],
+    "rmmod_ok": true,
+    "clean_unload": false,
+    "restored": {
+      "0000:44:00.0": true
+    },
+    "suite_result": null
+  }
+]

@@ -1,0 +1,83 @@
+[   10.035610] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x200000000 bytes=0x180000 verified=0x180000
+[   10.104177] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x200180000 bytes=0x2400000 verified=0x2400000
+[   10.154271] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   10.154277] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   10.154334] nvidia_rs 0000:01:00.0: bringup note 4d520048 00000000
+[   10.154340] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   10.154379] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb393000
+[   10.154385] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   11.222696] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202580000 bytes=0x100000 verified=0x100000
+[   11.252756] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   11.252758] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   11.252803] nvidia_rs 0000:01:00.0: bringup note 4d520048 00020000
+[   11.252807] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   11.252837] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb393200
+[   11.252840] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   11.343407] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   11.343413] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   11.343479] nvidia_rs 0000:01:00.0: bringup note 4d520048 00040000
+[   11.343486] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   11.343533] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb393400
+[   11.343539] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   11.490857] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   11.490862] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   11.490939] nvidia_rs 0000:01:00.0: bringup note 4d520048 00060000
+[   11.490950] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   11.491002] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb393600
+[   11.491009] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   11.635010] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   11.635016] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   11.635082] nvidia_rs 0000:01:00.0: bringup note 4d520048 00080000
+[   11.635089] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   11.635135] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb393800
+[   11.635142] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   11.789294] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   11.789300] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   11.789369] nvidia_rs 0000:01:00.0: bringup note 4d520048 000a0000
+[   11.789376] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   11.789423] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb393a00
+[   11.789429] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   11.940244] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   11.940250] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   11.940316] nvidia_rs 0000:01:00.0: bringup note 4d520048 000c0000
+[   11.940323] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   11.940369] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb393c00
+[   11.940375] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   12.088009] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   12.088014] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   12.088080] nvidia_rs 0000:01:00.0: bringup note 4d520048 000e0000
+[   12.088087] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   12.088134] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb393e00
+[   12.088139] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   12.327381] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   12.327387] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   12.327453] nvidia_rs 0000:01:00.0: bringup note 4d520048 00100000
+[   12.327460] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   12.327507] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb394000
+[   12.327513] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   12.430391] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   12.430397] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   12.430452] nvidia_rs 0000:01:00.0: bringup note 4d520048 00120000
+[   12.430459] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   12.430498] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb394200
+[   12.430504] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   12.528792] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   12.528799] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   12.528854] nvidia_rs 0000:01:00.0: bringup note 4d520048 00140000
+[   12.528861] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   12.528899] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb394400
+[   12.528905] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   12.641455] nvidia_rs 0000:01:00.0: bringup note 4d550011 04880006
+[   12.641459] nvidia_rs 0000:01:00.0: bringup note 4d550012 00000000
+[   12.641515] nvidia_rs 0000:01:00.0: bringup note 4d520048 00160000
+[   12.641521] nvidia_rs 0000:01:00.0: bringup note 4d52004c 000a0002
+[   12.641560] nvidia_rs 0000:01:00.0: bringup note 4d520008 fb394600
+[   12.641600] nvidia_rs 0000:01:00.0: bringup note 4d52000c 00000001
+[   16.608763] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202680000 bytes=0x100000 verified=0x100000
+[   16.661328] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202780000 bytes=0x100000 verified=0x100000
+[   16.681523] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202880000 bytes=0x100000 verified=0x100000
+[   16.701985] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202980000 bytes=0x100000 verified=0x100000
+[   16.782762] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202aa0000 bytes=0x100000 verified=0x100000
+[   18.937104] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202ba0000 bytes=0x100000 verified=0x100000
+[   24.189731] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202ca0000 bytes=0xe0000 verified=0xe0000
+[   39.441948] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202ca0000 bytes=0x100000 verified=0x100000

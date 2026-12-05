@@ -1,0 +1,81 @@
+{
+  "original_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "candidate": "_nv051333rm",
+  "synthetic_cases": [
+    {
+      "selector": 10,
+      "supplied_low_bits": "0x99",
+      "status": "0x0",
+      "operations": [
+        [
+          "read",
+          "0x10eb10",
+          "0x190001f4"
+        ],
+        [
+          "read",
+          "0x10eb14",
+          "0x0"
+        ],
+        [
+          "write",
+          "0x10eb10",
+          "0x190001f4"
+        ],
+        [
+          "write",
+          "0x10eb14",
+          "0x80000099"
+        ]
+      ]
+    },
+    {
+      "selector": 10,
+      "supplied_low_bits": "0x9c",
+      "status": "0x0",
+      "operations": [
+        [
+          "read",
+          "0x10eb10",
+          "0x190001f4"
+        ],
+        [
+          "read",
+          "0x10eb14",
+          "0x0"
+        ],
+        [
+          "write",
+          "0x10eb10",
+          "0x190001f4"
+        ],
+        [
+          "write",
+          "0x10eb14",
+          "0x8000009c"
+        ]
+      ]
+    },
+    {
+      "selector": 9,
+      "supplied_low_bits": "0x99",
+      "status": "0x2c",
+      "operations": []
+    }
+  ],
+  "stock_capture": {
+    "direct_reads": 0,
+    "direct_writes": 0,
+    "full_payload_writes_any_address": {},
+    "first_bus_status": {
+      "line": 78811,
+      "value": "0x4"
+    },
+    "observed_address_latch": [
+      {
+        "line": 291649,
+        "value": "0x8010eb17"
+      }
+    ]
+  }
+}

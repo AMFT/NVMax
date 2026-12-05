@@ -1,0 +1,21 @@
+cuda enter cuInit
+cuda return cuInit status=0
+cuda enter cuDriverGetVersion
+cuda return cuDriverGetVersion status=0
+cuda enter cuDeviceGetByPCIBusId
+cuda return cuDeviceGetByPCIBusId status=0
+cuda enter cuCtxCreate
+cuda return cuCtxCreate status=0
+cuda enter cuModuleLoad
+cuda return cuModuleLoad status=0
+cuda enter cuModuleGetFunction
+cuda return cuModuleGetFunction status=0
+cuda enter cuMemAlloc
+cuda return cuMemAlloc status=0
+cuda enter cuMemsetD8
+cuda return cuMemsetD8 status=0
+cuda enter cuLaunchKernel
+cuda return cuLaunchKernel status=0
+cuda enter cuCtxSynchronize
+cuda return cuCtxSynchronize status=0
+cuda enter cuMemcpyDtoH

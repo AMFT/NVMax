@@ -1,0 +1,14 @@
+{
+  "trial": "20261203-210514-2322688",
+  "source_commit": "a93960a",
+  "validation_groups": 37,
+  "cuda_client": "cuCtxCreate: CUDA status 801",
+  "channel_group": "alloc-out cls=0xa06c root=0xc1d00001 parent=0x5c000002 handle=0x5c000015 status=0 size=0",
+  "channel": "alloc-out cls=0xa16f root=0xc1d00001 parent=0x5c000015 handle=0x5c000019 status=0x56 size=0",
+  "verified_words": 0,
+  "module_unloaded": true,
+  "restored": {
+    "0000:44:00.0": true
+  },
+  "preflight_temperature": "read_at=2026-12-03T21:06:24-06:00\ntemperature_c=34\nlimit_c=75\nsource=nvidia-smi --query-gpu=temperature.gpu on 0000:44:00.0\nbdf=0000:44:00.0"
+}

@@ -1,0 +1,79 @@
+{
+  "original_rm_sha256": "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b",
+  "source": "offline original RM replay",
+  "standalone_trial": "20261204-083540-3210186",
+  "observations": [
+    {
+      "command": "0x20801702",
+      "input": "ffffffff",
+      "status": "0x0",
+      "output": "ffffffff",
+      "reads": [
+        [
+          "0x0",
+          "0x1173d0a2"
+        ],
+        [
+          "0x108",
+          "0x50000000"
+        ]
+      ],
+      "writes": []
+    },
+    {
+      "command": "0x801909",
+      "input": "01",
+      "status": "0x0",
+      "output": "01",
+      "reads": [],
+      "writes": [],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm"
+      ]
+    },
+    {
+      "command": "0x801909",
+      "input": "01",
+      "status": "0x0",
+      "output": "01",
+      "reads": [],
+      "writes": [],
+      "internal_policy_calls": []
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x0",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "internal_policy_calls": []
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x0",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "internal_policy_calls": [
+        "_nv022234rm",
+        "_nv014872rm"
+      ]
+    },
+    {
+      "command": "0x801909",
+      "input": "00",
+      "status": "0x3f",
+      "output": "00",
+      "reads": [],
+      "writes": [],
+      "internal_policy_calls": []
+    }
+  ],
+  "incomplete_replays": {
+    "0x2080200a": "Original binary entered _nv051077rm and attempted to read memory absent from the replay. No original status established.",
+    "0x83de0309": "Debugger object allocation under device 0x80 returned 0x1f before the control could run in replay. The standalone hardware trial allocated the object successfully."
+  }
+}

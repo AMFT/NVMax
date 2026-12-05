@@ -1,0 +1,436 @@
+{
+  "stock": {
+    "phases": [
+      "after_context",
+      "before_launch",
+      "after_launch",
+      "before_sync",
+      "after_sync",
+      "after_download"
+    ],
+    "phase_inside_api": {
+      "after_context": "cuCtxCreate",
+      "before_launch": "cuLaunchKernel",
+      "after_launch": "cuLaunchKernel",
+      "before_sync": "cuCtxSynchronize",
+      "after_sync": "cuCtxSynchronize",
+      "after_download": "cuMemcpyDtoH"
+    },
+    "unreturned_api": [],
+    "samples": {
+      "per_phase": {
+        "after_context": {
+          "status": "complete",
+          "t": null
+        },
+        "before_launch": {
+          "status": "complete",
+          "t": null
+        },
+        "after_launch": {
+          "status": "complete",
+          "t": null
+        },
+        "before_sync": {
+          "status": "complete",
+          "t": null
+        },
+        "after_sync": {
+          "status": "complete",
+          "t": null
+        },
+        "after_download": {
+          "status": "complete",
+          "t": null
+        }
+      },
+      "open_api_at_end": [],
+      "marker_count_matches": null,
+      "client_rc": null,
+      "process_end": null,
+      "fault_signals": []
+    },
+    "bus_master": {
+      "per_phase": {
+        "after_context": {
+          "command": "0507",
+          "bus_master": true,
+          "memory_decode": true
+        },
+        "before_launch": {
+          "command": "0507",
+          "bus_master": true,
+          "memory_decode": true
+        },
+        "after_launch": {
+          "command": "0507",
+          "bus_master": true,
+          "memory_decode": true
+        },
+        "before_sync": {
+          "command": "0507",
+          "bus_master": true,
+          "memory_decode": true
+        },
+        "after_sync": {
+          "command": "0507",
+          "bus_master": true,
+          "memory_decode": true
+        },
+        "after_download": {
+          "command": "0507",
+          "bus_master": true,
+          "memory_decode": true
+        }
+      },
+      "config_snapshots": {}
+    },
+    "failed_reads": [],
+    "flush": {
+      "values": {
+        "after_context": "00048800",
+        "before_launch": "00048800",
+        "after_launch": "00048800",
+        "before_sync": "00048800",
+        "after_sync": "00048800",
+        "after_download": "00048800"
+      },
+      "stable_across_phases": true,
+      "value": "nonzero",
+      "page_addresses": [
+        "0x4880000"
+      ],
+      "ownership": "unproven",
+      "lifetime": "unknown",
+      "evidence": [
+        "00048800 was written by the driver in this boot (5 write(s) in the guest mmiotrace): proves who programmed the register, not who allocated the page"
+      ],
+      "not_established": [
+        "no flush-page allocation record in the logs (the 148a29c standalone build has no M10 flush-page allocator, Claude.md 13.2)"
+      ]
+    },
+    "pbdma_gp_get": {
+      "unit0/ch5": {
+        "samples": [
+          {
+            "phase": "after_context",
+            "gp_get": "0x33"
+          },
+          {
+            "phase": "before_launch",
+            "gp_get": "0x37"
+          },
+          {
+            "phase": "after_launch",
+            "gp_get": "0x38"
+          },
+          {
+            "phase": "before_sync",
+            "gp_get": "0x38"
+          },
+          {
+            "phase": "after_sync",
+            "gp_get": "0x38"
+          },
+          {
+            "phase": "after_download",
+            "gp_get": "0x38"
+          }
+        ],
+        "changed": true
+      },
+      "unit1/ch16": {
+        "samples": [
+          {
+            "phase": "after_context",
+            "gp_get": "0x58"
+          },
+          {
+            "phase": "before_launch",
+            "gp_get": "0x59"
+          },
+          {
+            "phase": "after_launch",
+            "gp_get": "0x59"
+          },
+          {
+            "phase": "before_sync",
+            "gp_get": "0x59"
+          },
+          {
+            "phase": "after_sync",
+            "gp_get": "0x59"
+          },
+          {
+            "phase": "after_download",
+            "gp_get": "0x5a"
+          }
+        ],
+        "changed": true
+      }
+    },
+    "trace": null
+  },
+  "standalone": {
+    "phases": [
+      "after_context",
+      "before_launch",
+      "after_launch",
+      "before_sync",
+      "after_sync",
+      "after_download"
+    ],
+    "phase_inside_api": {
+      "after_context": "cuCtxCreate",
+      "before_launch": "cuLaunchKernel",
+      "after_launch": "cuLaunchKernel",
+      "before_sync": "cuCtxSynchronize",
+      "after_sync": "cuCtxSynchronize",
+      "after_download": "cuMemcpyDtoH"
+    },
+    "unreturned_api": [],
+    "samples": {
+      "per_phase": {
+        "after_context": {
+          "status": "complete",
+          "t": 1796416737.471425
+        },
+        "before_launch": {
+          "status": "complete",
+          "t": 1796416738.506169
+        },
+        "after_launch": {
+          "status": "complete",
+          "t": 1796416738.510005
+        },
+        "before_sync": {
+          "status": "complete",
+          "t": 1796416738.513856
+        },
+        "after_sync": {
+          "status": "complete",
+          "t": 1796416739.526478
+        },
+        "after_download": {
+          "status": "complete",
+          "t": 1796416741.554958
+        }
+      },
+      "open_api_at_end": [],
+      "marker_count_matches": true,
+      "client_rc": 1,
+      "process_end": "exited with 1",
+      "fault_signals": [],
+      "phase_span_s": 4.084,
+      "first_marker_after_trace_start_s": 29.157
+    },
+    "bus_master": {
+      "per_phase": {
+        "after_context": {
+          "command": "0103",
+          "bus_master": false,
+          "memory_decode": true
+        },
+        "before_launch": {
+          "command": "0103",
+          "bus_master": false,
+          "memory_decode": true
+        },
+        "after_launch": {
+          "command": "0103",
+          "bus_master": false,
+          "memory_decode": true
+        },
+        "before_sync": {
+          "command": "0103",
+          "bus_master": false,
+          "memory_decode": true
+        },
+        "after_sync": {
+          "command": "0103",
+          "bus_master": false,
+          "memory_decode": true
+        },
+        "after_download": {
+          "command": "0103",
+          "bus_master": false,
+          "memory_decode": true
+        }
+      },
+      "config_snapshots": {
+        "before_client": {
+          "command": "0103",
+          "bus_master": false,
+          "driver": "nvidia_rs",
+          "uptime": 8.1
+        },
+        "after_client": {
+          "command": "0103",
+          "bus_master": false,
+          "driver": "nvidia_rs",
+          "uptime": 52.73
+        }
+      }
+    },
+    "failed_reads": [],
+    "flush": {
+      "values": {
+        "after_context": "00000000",
+        "before_launch": "00000000",
+        "after_launch": "00000000",
+        "before_sync": "00000000",
+        "after_sync": "00000000",
+        "after_download": "00000000"
+      },
+      "stable_across_phases": true,
+      "value": "zero",
+      "meaning": "no sysmem flush page is programmed at any sampled phase",
+      "ownership": "not-applicable"
+    },
+    "pbdma_gp_get": {
+      "unit0/ch0": {
+        "samples": [
+          {
+            "phase": "after_context",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "before_launch",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "after_launch",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "before_sync",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "after_sync",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "after_download",
+            "gp_get": "0x0"
+          }
+        ],
+        "changed": false
+      },
+      "unit1/ch8": {
+        "samples": [
+          {
+            "phase": "after_context",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "before_launch",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "after_launch",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "before_sync",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "after_sync",
+            "gp_get": "0x0"
+          },
+          {
+            "phase": "after_download",
+            "gp_get": "0x0"
+          }
+        ],
+        "changed": false
+      }
+    },
+    "trace": {
+      "resource0": {
+        "t": 1796416737.456679,
+        "result": "22",
+        "errno": null
+      },
+      "mmap": {
+        "t": 1796416737.468745,
+        "result": "0x77f0684a5000",
+        "errno": null
+      },
+      "markers": [
+        1796416737.471425,
+        1796416738.506169,
+        1796416738.510005,
+        1796416738.513856,
+        1796416739.526478,
+        1796416741.554958
+      ],
+      "signals": [],
+      "end": {
+        "t": 1796416752.796145,
+        "how": "exited with 1"
+      },
+      "present": true,
+      "first": 1796416708.314008,
+      "last": 1796416752.796145,
+      "span_s": 44.482,
+      "inner_timeout_s": 25.0,
+      "inner_timeout_ended_client": null
+    }
+  },
+  "paired": {
+    "rows": [
+      {
+        "phase": "after_context",
+        "stock": true,
+        "standalone": "complete",
+        "same_api": true
+      },
+      {
+        "phase": "before_launch",
+        "stock": true,
+        "standalone": "complete",
+        "same_api": true
+      },
+      {
+        "phase": "after_launch",
+        "stock": true,
+        "standalone": "complete",
+        "same_api": true
+      },
+      {
+        "phase": "before_sync",
+        "stock": true,
+        "standalone": "complete",
+        "same_api": true
+      },
+      {
+        "phase": "after_sync",
+        "stock": true,
+        "standalone": "complete",
+        "same_api": true
+      },
+      {
+        "phase": "after_download",
+        "stock": true,
+        "standalone": "complete",
+        "same_api": true
+      }
+    ],
+    "standalone_missing_phases": [],
+    "api_mismatch_phases": [],
+    "decision": "standalone bus master clear at after_context (stock set): next, the single-variable bus-master trial (Claude.md 13.6)"
+  },
+  "standalone_guest": {
+    "timed_out": false,
+    "guest_timeout_seconds": null,
+    "elapsed_ms": 57077.6,
+    "qemu_rc": 0,
+    "guest_run_rc": 1,
+    "rmmod_ok": true,
+    "restored_to_nvidia": {
+      "0000:44:00.0": true
+    }
+  }
+}

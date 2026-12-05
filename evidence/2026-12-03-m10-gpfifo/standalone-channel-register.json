@@ -1,0 +1,24 @@
+{
+  "revision": "9e07430",
+  "trial": "20261204-081422-3174879",
+  "host_gpu": "0000:44:00.0",
+  "preflight_passed": 37,
+  "temperature_c": 34,
+  "client": "cuCtxCreate: CUDA status 1",
+  "successful_class_queries": {
+    "0xb0c0": 8,
+    "0xb0b5": 8
+  },
+  "last_uvm_failure": "UVM_REGISTER_CHANNEL 0x1b returned INVALID_ADDRESS 0x1e",
+  "idle_release": [
+    "fffffff0"
+  ],
+  "kernel_launched": false,
+  "verified_words": 0,
+  "timed_out": false,
+  "guest_run_rc": 1,
+  "rmmod_ok": true,
+  "restored_to_nvidia": {
+    "0000:44:00.0": true
+  }
+}

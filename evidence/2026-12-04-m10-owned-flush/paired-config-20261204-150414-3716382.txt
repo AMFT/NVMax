@@ -1,0 +1,3 @@
+PAIRED config phase=before_client command=0103 driver=nvidia_rs uptime=7.07
+PAIRED config phase=after_client command=0107 driver=nvidia_rs uptime=52.10
+PAIRED client rc=1 uptime=52.11

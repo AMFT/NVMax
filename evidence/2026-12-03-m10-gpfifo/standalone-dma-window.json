@@ -1,0 +1,46 @@
+{
+  "commit": "f5b0b30",
+  "trial": "20261203-232923-2562630",
+  "gate_checks": 37,
+  "bdf": "0000:44:00.0",
+  "cuda": [
+    "cuCtxCreate: CUDA status 1"
+  ],
+  "channel_requested": false,
+  "allocations_from_channel_or_tail": [
+    "alloc-out cls=0x40 root=0xc1d00001 parent=0x5c000002 handle=0x5c000010 status=0 size=0",
+    "alloc-out cls=0x40 root=0xc1d00001 parent=0x5c000002 handle=0x5c000011 status=0 size=0",
+    "alloc-out cls=0x40 root=0xc1d00001 parent=0x5c000002 handle=0x5c000012 status=0 size=0",
+    "alloc-out cls=0x40 root=0xc1d00001 parent=0x5c000002 handle=0x5c000013 status=0 size=0",
+    "alloc-out cls=0x40 root=0xc1d00001 parent=0x5c000002 handle=0x5c000014 status=0 size=0",
+    "alloc-out cls=0xa06c root=0xc1d00001 parent=0x5c000002 handle=0x5c000015 status=0 size=0",
+    "alloc-out cls=0x3e root=0xc1d00001 parent=0x5c000002 handle=0x5c000016 status=0 size=0"
+  ],
+  "dma_messages": [
+    "RAM mapping requires DMA sync: cpu=0x1051b7000 device=0x000000007ede5000",
+    "owner DMA mask=0xffffffff",
+    "table bytes=262144 device_address=0x00000000048c0000",
+    "table bytes=262144 device_address=0x0000000004900000",
+    "table bytes=65536 device_address=0x0000000004880000"
+  ],
+  "notes": [
+    [
+      "4d55000e",
+      "1000fee0"
+    ],
+    [
+      "4d55000f",
+      "00000000"
+    ]
+  ],
+  "uvm_messages": [
+    "cmd=0x21 rc=0 rmStatus=0x1f a0=0x200000000 a1=0x180000",
+    "cmd=0x4b rc=0 rmStatus=0x10006 a0=0x1000600000009 a1=0x0"
+  ],
+  "module_removed": true,
+  "clean_unload_marker": false,
+  "restored": {
+    "0000:44:00.0": true
+  },
+  "suite": null
+}

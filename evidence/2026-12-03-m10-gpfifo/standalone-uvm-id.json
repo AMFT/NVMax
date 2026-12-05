@@ -1,0 +1,16 @@
+{
+  "trial": "20261203-211341-2336398",
+  "source_commit": "bd77165",
+  "validation_groups": 37,
+  "chip": "0000:44:00.0",
+  "uvm_register_va_space_ioctl_observed": true,
+  "channel_group": "alloc-out cls=0xa06c root=0xc1d00001 parent=0x5c000002 handle=0x5c000015 status=0 size=0",
+  "channel": "alloc-out cls=0xa16f root=0xc1d00001 parent=0x5c000015 handle=0x5c000019 status=0x56 size=0",
+  "cuda_client": "cuCtxCreate: CUDA status 801",
+  "verified_words": 0,
+  "kernel_launched": false,
+  "module_unloaded": true,
+  "restored": {
+    "0000:44:00.0": true
+  }
+}

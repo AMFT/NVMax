@@ -1,0 +1,25 @@
+cuda enter cuInit
+cuda return cuInit status=0
+cuda enter cuDriverGetVersion
+cuda return cuDriverGetVersion status=0
+cuda enter cuDeviceGetByPCIBusId
+cuda return cuDeviceGetByPCIBusId status=0
+cuda enter cuCtxCreate
+cuda return cuCtxCreate status=0
+cuda enter cuModuleLoad
+cuda return cuModuleLoad status=0
+cuda enter cuModuleGetFunction
+cuda return cuModuleGetFunction status=0
+cuda enter cuMemAlloc
+cuda return cuMemAlloc status=0
+cuda enter cuMemsetD8
+cuda return cuMemsetD8 status=0
+cuda enter cuLaunchKernel
+cuda return cuLaunchKernel status=0
+cuda enter cuCtxSynchronize
+cuda return cuCtxSynchronize status=0
+cuda enter cuMemcpyDtoH
+cuda return cuMemcpyDtoH status=0
+cuda readback seed=8675309 words=[00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000]
+cuda comparison 0/64 words matched after device readback. output[0]=0x0, expected 0x845fed, output[1]=0x0, expected 0x9eb32654, output[2]=0x0, expected 0x3ceaac9f, output[3]=0x0, expected 0xda2232c6, output[4]=0x0, expected 0x7859b909, output[5]=0x0, expected 0x17913f70, output[6]=0x0, expected 0xb5c885bb, output[7]=0x0, expected 0x53000be2, output[8]=0x0, expected 0xf13f9225, output[9]=0x0, expected 0x8f77186c, output[10]=0x0, expected 0x2eae9ed7, output[11]=0x0, expected 0xcce6651e, output[12]=0x0, expected 0x6a1deb41, output[13]=0x0, expected 0x8557188, output[14]=0x0, expected 0xa78cf7f3, output[15]=0x0, expected 0x45c47e3a, output[16]=0x0, expected 0xe3f3c47d, output[17]=0x0, expected 0x812b4aa4, output[18]=0x0, expected 0x1f62d0ef, output[19]=0x0, expected 0xbe9a5756, output[20]=0x0, expected 0x5cd1dd99, output[21]=0x0, expected 0xfa08a3c0, output[22]=0x0, expected 0x98402a0b, output[23]=0x0, expected 0x367fb072, output[24]=0x0, expected 0xd5b736b5, output[25]=0x0, expected 0x73eebcfc, output[26]=0x0, expected 0x11260327, output[27]=0x0, expected 0xaf5d896e, output[28]=0x0, expected 0x4e950fd1, output[29]=0x0, expected 0xeccc9618, output[30]=0x0, expected 0x8a041c43, output[31]=0x0, expected 0x2833e28a, output[32]=0x0, expected 0xc66b68cd, output[33]=0x0, expected 0x65a2ef34, output[34]=0x0, expected 0x3da757f, output[35]=0x0, expected 0xa111fba6, output[36]=0x0, expected 0x3f4941e9, output[37]=0x0, expected 0xde80c850, output[38]=0x0, expected 0x7cb84e9b, output[39]=0x0, expected 0x1af7d4c2, output[40]=0x0, expected 0xb82f5b05, output[41]=0x0, expected 0x5666214c, output[42]=0x0, expected 0xf59da7b7, output[43]=0x0, expected 0x93d52dfe, output[44]=0x0, expected 0x310cb421, output[45]=0x0, expected 0xcf443a68, output[46]=0x0, expected 0x6d7380d3, output[47]=0x0, expected 0xcab071a, output[48]=0x0, expected 0xaae28d5d, output[49]=0x0, expected 0x481a1384, output[50]=0x0, expected 0xe65199cf, output[51]=0x0, expected 0x85896036, output[52]=0x0, expected 0x23c0e679, output[53]=0x0, expected 0xc1f86ca0, output[54]=0x0, expected 0x5f37f2eb, output[55]=0x0, expected 0xfd6f7952, output[56]=0x0, expected 0x9ca6ff95, output[57]=0x0, expected 0x3ade45dc, output[58]=0x0, expected 0xd815cc07, output[59]=0x0, expected 0x764d524e, output[60]=0x0, expected 0x1584d8b1, output[61]=0x0, expected 0xb3bc5ef8, output[62]=0x0, expected 0x51eb2523, output[63]=0x0, expected 0xef22ab6a
+cuda enter cuMemFree

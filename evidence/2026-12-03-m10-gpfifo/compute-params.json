@@ -1,0 +1,22 @@
+{
+  "trial": "20261204-002604-2667432",
+  "driver_commit": "17ad142",
+  "class_id": "0xb0c0",
+  "explicit_size": 0,
+  "params_hex": "000000000000000000f1167cfd7f0000",
+  "standalone_status": "0x56",
+  "original_offline": {
+    "status": "0x40",
+    "diagnostics": [
+      "Ac1"
+    ]
+  },
+  "cuda": [
+    "cuCtxCreate: CUDA status 801"
+  ],
+  "restored": {
+    "0000:44:00.0": true
+  },
+  "module_removed": true,
+  "clean_unload_marker": false
+}

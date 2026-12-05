@@ -1,0 +1,25 @@
+after_client reg=002284 value=00000000
+after_client reg=0022a4 value=00000000
+after_client reg=002630 value=00000000
+after_client reg=002634 value=01000004
+after_client reg=002640 value=10001000
+after_client reg=003080 value=10001000
+after_client reg=003084 value=00082008
+after_client reg=040120 value=00000000
+after_client reg=042120 value=00002008
+after_client reg=400500 value=00010001
+after_client reg=400700 value=00000000
+after_client reg=409b00 value=001fb341
+after_client reg=100c10 value=00048800
+after_client chid=0 instance=00000000 status=00000000
+after_client chid=1 instance=00000000 status=00000000
+after_client chid=2 instance=00000000 status=00000000
+after_client chid=3 instance=00000000 status=00000000
+after_client chid=4 instance=00000000 status=00000000
+after_client chid=5 instance=00000000 status=00000000
+after_client chid=6 instance=00000000 status=00000000
+after_client chid=7 instance=00000000 status=00000000
+after_client chid=8 instance=00000000 status=11000000
+after_client chid=9 instance=00000000 status=00000000
+after_client chid=10 instance=00000000 status=00000000
+after_client chid=11 instance=00000000 status=00000000

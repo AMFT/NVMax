@@ -1,0 +1,125 @@
+{
+  "original_enable": "_nv040207rm",
+  "kernel_fifo_slot": "0x2d0",
+  "cases": [
+    {
+      "line": 469510,
+      "channel": 0,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 520845,
+      "channel": 1,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 709328,
+      "channel": 2,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 755813,
+      "channel": 3,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 756670,
+      "channel": 4,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 766610,
+      "channel": 8,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 766614,
+      "channel": 9,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 766618,
+      "channel": 10,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 766622,
+      "channel": 11,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 766626,
+      "channel": 12,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 766630,
+      "channel": 13,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 766634,
+      "channel": 14,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 766638,
+      "channel": 15,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 769968,
+      "channel": 16,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 769997,
+      "channel": 17,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 770028,
+      "channel": 18,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    },
+    {
+      "line": 770061,
+      "channel": 19,
+      "before": "0x11000000",
+      "command": "0x11000400",
+      "after": "0x11000001"
+    }
+  ]
+}

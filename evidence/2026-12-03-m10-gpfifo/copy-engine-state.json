@@ -1,0 +1,52 @@
+{
+  "CE0": {
+    "local_register": "0x104f10",
+    "read_line": 80728,
+    "write_line": 80729,
+    "read_value": 0,
+    "written_value": 0,
+    "reset_bit": 6,
+    "runlist": 4,
+    "type": 1,
+    "stock_transitions": [
+      {
+        "line": 80727,
+        "enabled": true,
+        "before": "0xa011212d",
+        "after": "0xa011216d"
+      },
+      {
+        "line": 830173,
+        "enabled": false,
+        "before": "0xbc11216d",
+        "after": "0xbc11212d"
+      }
+    ],
+    "standalone_enabled_polls": 0
+  },
+  "CE2": {
+    "local_register": "0x106f10",
+    "read_line": 80732,
+    "write_line": 80733,
+    "read_value": 0,
+    "written_value": 0,
+    "reset_bit": 21,
+    "runlist": 0,
+    "type": 3,
+    "stock_transitions": [
+      {
+        "line": 80731,
+        "enabled": true,
+        "before": "0xa011216d",
+        "after": "0xa031216d"
+      },
+      {
+        "line": 830171,
+        "enabled": false,
+        "before": "0xbc31216d",
+        "after": "0xbc11216d"
+      }
+    ],
+    "standalone_enabled_polls": 0
+  }
+}

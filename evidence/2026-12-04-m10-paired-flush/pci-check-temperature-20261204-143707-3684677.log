@@ -1,0 +1,5 @@
+read_at=2026-12-04T14:38:16-06:00
+temperature_c=35
+limit_c=75
+source=nvidia-smi --query-gpu=temperature.gpu on 0000:44:00.0
+bdf=0000:44:00.0

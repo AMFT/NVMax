@@ -1,0 +1,31 @@
+{
+  "passed": true,
+  "bdf": "0000:44:00.0",
+  "bdfs": [
+    "0000:44:00.0"
+  ],
+  "driver": "stock",
+  "sm_target": "sm_50",
+  "guest_cmd": "export GPU_BDF GPU_COUNT; /bin/sh /repo/stock-flush-command.sh 20261204-140210-3651745",
+  "bringup_level": null,
+  "runtime_engines": 1,
+  "elapsed_ms": 18030.9,
+  "timed_out": false,
+  "qemu_rc": 0,
+  "guest_run_rc": 0,
+  "rmmod_ok": true,
+  "clean_unload": true,
+  "gm107_runtime_teardown": null,
+  "restored_to_nvidia": {
+    "0000:44:00.0": true
+  },
+  "bringup_notes": [],
+  "suite_result": {
+    "passed": true,
+    "driver_api_version": 13000,
+    "seed": 8675309,
+    "verified_words": 64,
+    "context_destroyed": true
+  },
+  "log": "/tmp/m10-arch-live.RCh3oM/reports/vfio-guest-flush-stock-20261204-140210-3651745.log"
+}

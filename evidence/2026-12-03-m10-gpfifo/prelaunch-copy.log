@@ -1,0 +1,22 @@
+cuda enter cuInit
+cuda return cuInit status=0
+cuda enter cuDriverGetVersion
+cuda return cuDriverGetVersion status=0
+cuda enter cuDeviceGetByPCIBusId
+cuda return cuDeviceGetByPCIBusId status=0
+cuda enter cuCtxCreate
+cuda return cuCtxCreate status=0
+cuda enter cuModuleLoad
+cuda return cuModuleLoad status=0
+cuda enter cuModuleGetFunction
+cuda return cuModuleGetFunction status=0
+cuda enter cuMemAlloc
+cuda return cuMemAlloc status=0
+cuda enter copy probe cuMemcpyHtoD
+cuda return copy probe cuMemcpyHtoD status=0
+cuda enter copy probe cuMemcpyDtoH after upload
+cuda return copy probe cuMemcpyDtoH after upload status=0
+cuda upload readback words=[00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000, 00000000]
+cuda enter cuMemsetD8
+cuda return cuMemsetD8 status=0
+cuda enter copy probe cuMemcpyDtoH after fill

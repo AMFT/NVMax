@@ -1,0 +1,52 @@
+{
+  "commit": "8fe65dc",
+  "trial": "20261204-001827-2654894",
+  "gate_checks": 37,
+  "bdf": "0000:44:00.0",
+  "cuda": [
+    "cuCtxCreate: CUDA status 801"
+  ],
+  "channel_requested": true,
+  "allocations_from_channel_or_tail": [
+    "alloc-out cls=0xa16f root=0xc1d00001 parent=0x5c000015 handle=0x5c000019 status=0 size=0",
+    "alloc-out cls=0xb0c0 root=0xc1d00001 parent=0x5c000019 handle=0x5c00001a status=0x56 size=0"
+  ],
+  "dma_messages": [
+    "owner DMA mask=0xffffffff",
+    "table bytes=262144 device_address=0x00000000048c0000",
+    "table bytes=262144 device_address=0x0000000004900000",
+    "table bytes=262144 device_address=0x0000000004b00000",
+    "table bytes=65536 device_address=0x0000000004880000"
+  ],
+  "notes": [
+    [
+      "4d55000e",
+      "1000fee0"
+    ],
+    [
+      "4d55000f",
+      "00000000"
+    ],
+    [
+      "4d550010",
+      "00002000"
+    ],
+    [
+      "4d550011",
+      "04880006"
+    ],
+    [
+      "4d550012",
+      "00000000"
+    ]
+  ],
+  "uvm_messages": [
+    "cmd=0x4b rc=0 rmStatus=0x10006 a0=0x1000600000009 a1=0x0"
+  ],
+  "module_removed": true,
+  "clean_unload_marker": false,
+  "restored": {
+    "0000:44:00.0": true
+  },
+  "suite": null
+}

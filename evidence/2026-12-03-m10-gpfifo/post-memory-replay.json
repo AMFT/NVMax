@@ -1,0 +1,16 @@
+{
+  "start": "0xdf31",
+  "end": "0xe3c1",
+  "contiguous_events": 232,
+  "last_line": 80605,
+  "instructions": 57,
+  "strap_and_column": [],
+  "first_line": 80374,
+  "polls": {
+    "0xdf31": 1,
+    "0xdf34": 1
+  },
+  "requested_delays": 0,
+  "timer_samples": 0,
+  "scope": "Archived stock MMIO only. Delay durations are not measured by this comparison."
+}

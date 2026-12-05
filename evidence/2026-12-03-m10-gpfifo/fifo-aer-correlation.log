@@ -1,0 +1,26 @@
+[    9.817682] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x200180000 bytes=0x2400000 verified=0x2400000
+[   10.892759] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202580000 bytes=0x100000 verified=0x100000
+[   15.935709] nvidia_rs 0000:01:00.0: bringup note 4d490020 00000004
+[   15.935710] nvidia_rs 0000:01:00.0: bringup note 4d490021 8c0001fe
+[   15.935712] nvidia_rs 0000:01:00.0: bringup note 4d490022 8010eb17
+[   15.935714] nvidia_rs 0000:01:00.0: bringup note 4d490023 800000a1
+[   15.935716] nvidia_rs: rt RM_CONTROL cmd=0x20801702 status=0x56
+[   16.257656] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202680000 bytes=0x100000 verified=0x100000
+[   16.283469] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202780000 bytes=0x100000 verified=0x100000
+[   16.297580] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202880000 bytes=0x100000 verified=0x100000
+[   16.311674] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202980000 bytes=0x100000 verified=0x100000
+[   16.385762] nvidia_rs 0000:01:00.0: Maxwell sysmem table readback root=0x4880000 va=0x202aa0000 bytes=0x100000 verified=0x100000
+[   16.430016] nvidia_rs 0000:01:00.0: Maxwell UVM table bytes=262144 device_address=0x00000000074c0000
+qemu-system-x86_64: vfio_err_notifier_handler(0000:44:00.0) Unrecoverable error detected. Please collect any data possible and then kill the guest
+qemu-system-x86_64: vfio_err_notifier_handler(0000:44:00.0) Unrecoverable error detected. Please collect any data possible and then kill the guest
+qemu-system-x86_64: vfio_err_notifier_handler(0000:44:00.0) Unrecoverable error detected. Please collect any data possible and then kill the guest
+qemu-system-x86_64: vfio_err_notifier_handler(0000:44:00.0) Unrecoverable error detected. Please collect any data possible and then kill the guest
+in seq=135 cmd=0x20801702 status=0 size=4 bytes=ffffffff
+Dec 04 12:21:50.979143 prox kernel: pcieport 0000:40:02.0:   device [8086:3c04] error status/mask=00004000/00318000
+Dec 04 12:21:50.979762 prox kernel: pcieport 0000:40:02.0:    [14] CmpltTO                (First)
+Dec 04 12:21:51.105963 prox kernel: pcieport 0000:40:02.0: AER: Root Port link has been reset (0)
+Dec 04 12:21:51.106803 prox kernel: pcieport 0000:40:02.0: AER: device recovery failed
+Dec 04 12:21:51.108687 prox kernel: pcieport 0000:40:02.0:   device [8086:3c04] error status/mask=00004000/00318000
+Dec 04 12:21:51.109303 prox kernel: pcieport 0000:40:02.0:    [14] CmpltTO                (First)
+Dec 04 12:21:51.233953 prox kernel: pcieport 0000:40:02.0: AER: Root Port link has been reset (0)
+Dec 04 12:21:51.234680 prox kernel: pcieport 0000:40:02.0: AER: device recovery failed

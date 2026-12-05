@@ -31,8 +31,8 @@ Active reverse-engineering and bring-up (December 2026). The driver boots the ca
 
 ## Credit
 
-NVMax is a port of **[NVDriver](https://github.com/nvdriver/nvdriver)** and would not exist without that project and its maintainers. It also builds on NVIDIA's open kernel modules and on public Maxwell documentation work by the Nouveau project. All upstream licenses and attribution are preserved in the tree.
+NVMax is a port of **[NVDriver](https://github.com/nvdriver/nvdriver)** and would not exist without that project and its maintainers. It also builds on NVIDIA's open kernel modules and on public Maxwell documentation work by the Nouveau project. Upstream attribution is preserved in `NOTICE.txt` and upstream NVDriver's licence in `licenses/nvdriver-LICENSE.txt`; the GPL-2.0 text the kernel shim requires is in `licenses/COPYING-GPL-2.0.txt`. `docs/00-provenance-and-scope.md` §1 records the provenance of each file.
 
 ## License
 
-See the license files in the tree; upstream components remain under their original licenses.
+See `licenses/` and `NOTICE.txt`; upstream components remain under their original licenses.

@@ -19,8 +19,28 @@ begins at the last upstream commit in the fork:
 | Upstream project | `nvdriver/nvdriver` (previously `QuixiAI/nvdriver`) |
 | Everything after the fork point | the crew's work, and the subject of this repository |
 
-Upstream attribution and licence files are preserved verbatim at the repository root
-(`NOTICE.txt`, `licenses/`).
+Upstream attribution and licence files are preserved verbatim in this repository:
+`NOTICE.txt` and `licenses/supported-gpus.txt` are byte-identical to the fork point
+(upstream blobs `044e122c…` and `9a1f7c6e…`). Two further licence files were added on
+2026-12-05 and are **not** fork-point files:
+
+| File | What it is | Provenance |
+|---|---|---|
+| `licenses/nvdriver-LICENSE.txt` | upstream NVDriver's root `LICENSE` — MIT, *Copyright (c) 2026 QuixiAI / Eric Hartford* | byte-identical to upstream blob `0a0beaae94cc36f5cd7aed954fa2c42fe8dbe3d6` (1080 bytes), retrieved 2026-12-05 |
+| `licenses/COPYING-GPL-2.0.txt` | the GNU General Public License, version 2 | verbatim FSF text from `https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt`, 17,984 bytes, sha256 `edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6` |
+
+Two qualifications matter for compliance:
+
+1. **Upstream had no `LICENSE` file at the fork point.** It was added upstream one day later,
+   on 2026-12-01, by commit `33ff608a884fad3d16b41701ae23a78fa357ca4d` ("Add MIT LICENSE and
+   unify repository SPDX/Cargo/module licensing"), which also relicensed upstream's
+   `kernel-open/` and `tests/vm/` SPDX headers from GPL-2.0 to MIT. At the fork point
+   `kernel-open/nvidia/gpu_owner.c` carries `SPDX-License-Identifier: GPL-2.0`, so the C shim
+   exported here remains a GPL-2.0 derivative — which is why the GPL-2.0 text is in this tree.
+2. **NVIDIA's own licence file is not reproduced here.** The open-kernel tag this work derives
+   from (`580.178.04`) ships a single `COPYING` (19,391 bytes) that grants MIT for the
+   individual files and embeds an older editorial revision of the same GPL-2.0 text. The
+   canonical FSF text is used instead; the licence is the same document in both.
 
 ## 2. What was exported, and from where
 

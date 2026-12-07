@@ -17,7 +17,7 @@ while read -r mod; do
 done < /etc/modules
 port() {
     for p in /sys/class/virtio-ports/*; do
-        [ "$(cat "$p/name" 2>/dev/null)" = "jnissi.rom$1" ] && { echo "/dev/${p##*/}"; return 0; }
+        [ "$(cat "$p/name" 2>/dev/null)" = "nvmax.rom$1" ] && { echo "/dev/${p##*/}"; return 0; }
     done
     return 1
 }

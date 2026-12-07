@@ -67,7 +67,7 @@ def run(directory, physical, compare_post=False):
            '-sandbox', 'on,obsolete=deny,elevateprivileges=allow,spawn=deny,resourcecontrol=deny', '-device', 'virtio-serial-pci,id=fwbus,addr=8']
     for i in range(2):
         rom = out / f'board{i}.rom'; rom.touch(mode=0o600)
-        cmd += ['-chardev', f'file,id=r{i},path={rom}', '-device', f'virtserialport,bus=fwbus.0,name=jnissi.rom{i},chardev=r{i}']
+        cmd += ['-chardev', f'file,id=r{i},path={rom}', '-device', f'virtserialport,bus=fwbus.0,name=nvmax.rom{i},chardev=r{i}']
     for i, dev in enumerate(selected, 1):
         cmd += ['-device', f'pcie-root-port,id=rp{i},chassis={i},slot={i},addr={i+3:x}',
                 '-device', f"vfio-pci,host={dev['bdf']},bus=rp{i},addr=0,rombar=0"]

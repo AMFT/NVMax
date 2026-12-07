@@ -8,7 +8,7 @@ Copy it over an NVDriver checkout at the fork point to obtain that state; see
 | | |
 |---|---|
 | Upstream fork point | `f002da37b2975830c6b7dabfac14ca219a631558` (nvdriver/nvdriver) |
-| Exported tip | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` (2026-12-05 12:43 CST) |
+| Exported tip | `592b7c03cd4f3894c860a87404b60a8f46037c41` (2026-12-07 10:29 CST) |
 | Layout | upstream paths preserved: `src/nvidia/src/…`, `src/nvidia/kernel/…`, `src/nvidia/tests/…` |
 
 ## Composition
@@ -40,8 +40,12 @@ Copy it over an NVDriver checkout at the fork point to obtain that state; see
 - A preserved pre-existing GM107 GR-FIFO register-list change (`542d123`), whose original
   authorship could not be established.
 
-The only driver change after `30799aa` is `2e1ff2f`, which reformats
-`src/nvidia/tests/gr_netlist_pack.rs` and changes no behaviour.
+The driver changes after `30799aa` are `2e1ff2f`, which reformats
+`src/nvidia/tests/gr_netlist_pack.rs` and changes no behaviour; `de6f7f3`, which accepts any
+GM107 board status with bit 2 set rather than requiring exactly `4`, because the die carries
+an extra pending bit 1 that predates driver observation; and `3f3650c`, which adds a
+non-x86-64 `detect_current_x86` that reports `Unknown` — there are no CPUID leaves to scan on
+such a host, so Apple Silicon development machines no longer fail to build.
 
 ## `patches/` — committed work that is *not* merged into this tip
 
@@ -67,7 +71,9 @@ cp -R driver/src/. <nvdriver>/src/          # the exported tip state
 
 The patches do not compose with that state. Verified results — measured against a **full checkout
 at the exported tip `2e1ff2f`**, not against the fork-point-plus-`cp` tree above, because `0002`
-also touches `tests/` and `tools/`:
+also touches `tests/` and `tools/`. **These results were not re-measured at the current tip
+`592b7c0`.** The two driver files that changed since (`gm107_board.rs` and `hypervisor.rs`) are
+not among the failure sites recorded below, but the composition has not been re-run:
 
 | Patch | Its own base | Against the exported tip (`2e1ff2f`) |
 |---|---|---|

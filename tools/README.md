@@ -8,7 +8,7 @@ turn raw captures into findings.
 Two provenance groups are kept apart on purpose:
 
 - **Repository tooling** — from the driver repository at the exported tip
-  `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de`, paths mirroring upstream `tools/`.
+  `592b7c03cd4f3894c860a87404b60a8f46037c41`, paths mirroring upstream `tools/`.
 - **Capture tooling** — `capture/`, the per-trial samplers, guest commands, host-side runners
   and summarizers used for the paired runs. These were not committed to the driver repository.
 

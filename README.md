@@ -25,6 +25,7 @@ Active reverse-engineering and bring-up (December 2026). The driver boots the ca
 
 - `driver/` — the Rust driver, Maxwell port
 - `kernel/` — the C kernel shim and recovery/fencing paths
+- `delta1/` — the M10 eviction line, published unmerged alongside the main line
 - `tools/` — register sampler, paired-capture runners, offline validation gate
 - `docs/` — reverse-engineering findings and design notes
 - `evidence/` — index of hardware run artifacts

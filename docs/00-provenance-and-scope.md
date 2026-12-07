@@ -45,19 +45,26 @@ Two qualifications matter for compliance:
 ## 2. What was exported, and from where
 
 The exported state is the **latest committed state** of the crew's work at the time of
-publication — `2e1ff2f`, 2026-12-05 12:43 CST on the main line, and `a8e43af`, 2026-12-05
-14:22 CST on the Phase 2/3 branch. Two branches carry the newest work and they are **not
-merged into each other**, so both are represented here rather than silently reconciled.
+publication — `592b7c0`, 2026-12-07 10:29 CST on the main line, `a8e43af`, 2026-12-05
+14:22 CST on the Phase 2/3 branch, and `0db77d5`, 2026-12-07 10:29 CST on the delta1 line.
+Three branches carry the newest work and they are **not merged into each other**, so all
+three are represented here rather than silently reconciled.
 
 | Area | Source ref | Commit | Contents |
 |---|---|---|---|
-| `driver/` | branch `minimax/m10-identity-4i0k` | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` (2026-12-05 12:43 CST) | 65 files under `src/` that differ between the fork point and this tip |
-| `kernel/` | same branch | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` | 23 files under `kernel-open/` that differ between the fork point and this tip |
+| `driver/` | branch `minimax/m10-identity-4i0k` | `592b7c03cd4f3894c860a87404b60a8f46037c41` (2026-12-07 10:29 CST) | 66 files under `src/` that differ between the fork point and this tip |
+| `kernel/` | same branch | `592b7c03cd4f3894c860a87404b60a8f46037c41` | 23 files under `kernel-open/` that differ between the fork point and this tip |
 | `kernel/phase2/` | branch `antigravity/m10-phase2-multidie` | `a8e43af62462af60eb1fa88f97a0224fad0f2f89` (2026-12-05 14:22 CST) | the 22 files the Phase 2 and Phase 3 commits touch, at upstream paths, plus `phase2.patch` |
+| `delta1/` | branch `claude/m10-delta1-eviction` | `0db77d591f2fb950f881c5bb92f73cf9a2422410` (2026-12-07 10:29 CST) | the 11 files this line changes from its merge-base `2203061`, at upstream paths, plus `delta1.patch` |
 | `driver/patches/` | branches `codex/m10-claude-phase1`, `codex/m10-cuda-timing`, `codex/preserved-bus-info-v2-20261204` | `b4001df373cfd0452e05435b1060c0b372863908`, `aab608e1abb0d11c9b889d10bcd9944e2702eda4`, `ea62c7ee70ac1ffd8287d586c2f6272dc66362b7` | three unmerged lines, as patches |
-| `tools/` | same branch, plus capture tooling | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` | curated tooling; see `tools/README.md` |
-| `tests/` | same branch | `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` | 9 files under `tests/` that differ between the fork point and this tip |
+| `tools/` | same branch, plus capture tooling | `592b7c03cd4f3894c860a87404b60a8f46037c41` | curated tooling; see `tools/README.md` |
+| `tests/` | same branch | `592b7c03cd4f3894c860a87404b60a8f46037c41` | 9 files under `tests/` that differ between the fork point and this tip |
 | `docs/`, `evidence/` | crew analyses and run records | — | see below |
+
+`kernel/phase2/` is deliberately **not** re-pinned. Its branch has advanced past `a8e43af`
+by one commit, but that commit touches only an excluded path, so the published content is
+unchanged and the measured suite totals in `docs/09` still describe exactly what is
+published here.
 
 ### The exported driver tip, in lineage order
 
@@ -72,7 +79,22 @@ the block executed) → `30799aa` (**computed `0x418880` GPC MMU mirror** — cl
 `docs/13-gm107-gpc-mmu-mirror.md`) → `2203061` (a note-code disjointness gate step; `tools/`)
 → `06a05b5` (**bounded owner drain at unload, with a timeout and a warning**; `kernel-open/`)
 → `16304d6` (`READ_ONCE`/`WRITE_ONCE` on every `runtime_parked` access; `kernel-open/`)
-→ `2e1ff2f` (formatting only; `src/nvidia/tests/gr_netlist_pack.rs`).
+→ `2e1ff2f` (formatting only; `src/nvidia/tests/gr_netlist_pack.rs`) → `de6f7f3`
+(**accept any GM107 board status with bit 2 set** — the die carries an extra pending
+bit 1 that predates driver observation; `src/nvidia/src/gpu/gm107_board.rs`) → `3f3650c`
+(**non-x86-64 hosts report `Unknown`** — there are no CPUID leaves to scan, so Apple
+Silicon development machines no longer fail the build; `src/nvidia/src/hypervisor.rs`)
+→ `4c079ce` (**always pass `firmware_class.path`** — level ≥ 5 bring-up requests the
+firmware containers regardless of `m10_cold_board`, so the guest loader always points at
+the repo copy; `tools/vm/run_vfio_guest.py`) → `592b7c0` (**log errno and raw values for
+the M10 capacity register reads** — the lease read collapses every failure to `~0U`, so
+the kernel log now distinguishes `-ERANGE`, `-ENODEV` and an all-ones response;
+`kernel-open/nvidia/pci_driver.c`).
+
+Three commits between `2e1ff2f` and `592b7c0` touch only paths this repository does not
+export, so they contribute no published content: `dde2808` (an excluded host-BMC tool and
+an internal analysis note), `fb35b74` (a root-level build file) and `b572df0` (an internal
+verification log).
 
 ## 3. What is *not* merged into the exported tip
 
@@ -149,6 +171,8 @@ reflected here:
 | `tools/t620/idrac_power.py` | host BMC administration, not driver tooling; it also carries an internal BMC address. |
 | Inference-workload labs: `m10-layer8`, `m10-experts80`, `m10-moe-layer`, `m10-moe-lab`, `qnext-expert-graph`, `bench/`, `vm/m10-expert-dispatch`, `vm/t620-expert-guest`, `vm/t620-cpu-placement` | workload experiments, not bring-up, verification or capture tooling. |
 | Artifact-collection helpers that embed a private host address | guardrail. |
+| The `analysis/` and `reports/` paths the delta1 line changes | internal analysis notes and raw guest console logs; neither is driver, kernel, tooling or test content. |
+| Excluded paths inside `delta1/delta1.patch` | the patch is restricted to the exported file set. The full cumulative diff would carry the internal BMC address that `tools/t620/idrac_power.py` is excluded for, so publishing it unfiltered would defeat the exclusion. |
 
 ## 6. Guardrails observed
 
@@ -162,15 +186,16 @@ reflected here:
 ### Redaction on export
 
 Personal names are redacted when a file is written to this repository. The substitution is
-mechanical and is applied to **every** exported file, not only the ones that needed it. Three
+mechanical and is applied to **every** exported file, not only the ones that needed it. Four
 rules exist: a home-directory path under `/Users/` has its account-name component replaced with
 `<user>`; a home-directory path under `/home/` has its account-name component replaced with
-`<user>`; and one first name in a source comment is replaced with "the operator".
+`<user>`; one first name in a source comment is replaced with "the operator"; and a
+virtio-serial port name that carried an organisation identifier is replaced with a neutral one.
 
 The rules are stated without quoting the names they remove, because quoting them here would
 publish exactly what the redaction exists to withhold.
 
-Four files are affected as of this revision:
+Six files are affected as of this revision:
 
 | File | What was redacted |
 |---|---|
@@ -178,6 +203,17 @@ Four files are affected as of this revision:
 | `tools/check_maxwell_mc_native_prelude.py` | a `/Users/` path |
 | `tools/check_gm107_fb_info.py` | two `/Users/` paths |
 | `tools/check_m10_arch_info.py` | a first name in a comment |
+| `tools/vm/t620-clock-ab/nouveau-init.sh` | a virtio-serial port name |
+| `tools/vm/t620-clock-ab/nouveau_reference.py` | the same port name, on the creating side |
+
+The last two are a matched pair: one side creates the port and the other looks it up by
+name, so both are rewritten together and the lookup still resolves.
+
+**Redaction must be re-applied after every extraction.** The extraction step writes verbatim
+committed bytes, so a refresh that does not re-run the redaction pass silently republishes
+every name and home path a previous revision removed. The maintenance script now re-applies
+the rules to the whole tree after extracting, and refuses to report success while any
+redaction target survives anywhere in the tree.
 
 **This is the one place where a published file is not byte-identical to its committed source.**
 Everything else in this repository is verbatim. The divergence is deliberate, it is limited to

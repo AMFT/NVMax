@@ -8,7 +8,7 @@ on two branches that are **not merged into each other**.
 
 | | |
 |---|---|
-| Source | branch `minimax/m10-identity-4i0k` @ `2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de` (2026-12-05 12:43 CST) |
+| Source | branch `minimax/m10-identity-4i0k` @ `592b7c03cd4f3894c860a87404b60a8f46037c41` (2026-12-07 10:29 CST) |
 | Contents | the 23 files under upstream `kernel-open/` that differ between the fork point `f002da37` and this tip |
 | Layout | `kernel/` **is** upstream `kernel-open/`: `kernel/nvidia/*.c` → `kernel-open/nvidia/*.c` |
 

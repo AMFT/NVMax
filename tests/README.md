@@ -2,7 +2,7 @@
 
 The 9 files under upstream `tests/` that differ between the fork point
 `f002da37b2975830c6b7dabfac14ca219a631558` and the exported tip
-`2e1ff2f9c80d5cc1b91fd8ae0d66bdf22da4e5de`. Paths mirror upstream, so this directory can be
+`592b7c03cd4f3894c860a87404b60a8f46037c41`. Paths mirror upstream, so this directory can be
 copied straight over an NVDriver checkout's `tests/`.
 
 | Path | What it is |

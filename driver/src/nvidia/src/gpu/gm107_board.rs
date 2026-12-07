@@ -42,7 +42,11 @@ pub fn prepare(
 ) -> Result<(), i32> {
     use super::bus_stage::{INTERRUPT_MASK_AT_CONSTRUCT, INTERRUPT_MASK_AT_LOAD};
     *position = 0x1100;
-    if read(io, 0x1100)? != 4 {
+    // The capture read exactly 4, but this die also carries an extra pending
+    // bit 1 that predates driver observation. note_m10_bus_stage gates on the
+    // same bit, so accept any status with bit 2 set and let the capture's
+    // read() still reject poison values.
+    if read(io, 0x1100)? & 4 == 0 {
         return Err(-19);
     }
     write(

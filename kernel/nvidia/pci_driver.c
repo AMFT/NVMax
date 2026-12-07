@@ -104,8 +104,26 @@ static unsigned int nv_rs_m10_lease_read(void *pci, unsigned int offset)
 u32 nv_rs_m10_runtime_capacity(struct nv_rs_pci *pci, u32 *active_fbps)
 {
     struct nv_rs_gm107_capacity measured;
-    if (!nv_rs_m10_engine_test_allowed(pci) || !m10_init_ring ||
-        !nv_rs_gm107_capacity(pci, nv_rs_m10_lease_read, &measured))
+    struct device *dev;
+    u32 fbp_count = 0, fbpa_count = 0, fbp_disabled = 0;
+    int fbp_err, fbpa_err, disabled_err;
+
+    if (!nv_rs_m10_engine_test_allowed(pci) || !m10_init_ring)
+        return 0;
+    dev = nv_rs_pci_device(pci);
+    fbp_err = nv_rs_pci_read32(pci, NV_RS_GM107_FBP_COUNT, &fbp_count);
+    fbpa_err = nv_rs_pci_read32(pci, NV_RS_GM107_FBPA_COUNT, &fbpa_count);
+    disabled_err = nv_rs_pci_read32(pci, NV_RS_GM107_FBPA_DISABLED, &fbp_disabled);
+    /* The lease read collapses every failure to ~0U, so errno and the raw
+     * value are logged here to tell -ERANGE, -ENODEV and an all-ones
+     * response apart in the kernel log. */
+    dev_info(dev,
+             "nvidia_rs: capacity diagnostic: fbp_count@%05x err=%d val=%08x "
+             "fbpa_count@%05x err=%d val=%08x fbpa_disabled@%05x err=%d val=%08x\n",
+             NV_RS_GM107_FBP_COUNT, fbp_err, fbp_count,
+             NV_RS_GM107_FBPA_COUNT, fbpa_err, fbpa_count,
+             NV_RS_GM107_FBPA_DISABLED, disabled_err, fbp_disabled);
+    if (!nv_rs_gm107_capacity(pci, nv_rs_m10_lease_read, &measured))
         return 0;
     *active_fbps = measured.active_fbps;
     return measured.common_mib;

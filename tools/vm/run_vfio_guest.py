@@ -599,11 +599,16 @@ def main() -> int:
 
     kernel_args = "console=ttyS0 rdinit=/init panic=-1 nokaslr pci=realloc"
     modparams = args.modparams
-    if args.driver == "rust" and "m10_cold_board=1" in modparams.split():
+    if args.driver == "rust":
+        # Level >= 5 bringup requests the firmware containers (gv100.fw /
+        # gm107.fw) regardless of m10_cold_board, so always point the guest
+        # firmware loader at the repo copy; the cold-board existence check
+        # stays gated on m10_cold_board=1 (gm107-board.bin exists nowhere).
         firmware = ROOT / "firmware/nvidia-rs/580.178.04"
-        for filename in ("gm107.fw", "gm107-board.bin"):
-            if not (firmware / filename).is_file():
-                raise SystemExit(f"Missing M10 guest firmware: {firmware / filename}")
+        if "m10_cold_board=1" in modparams.split():
+            for filename in ("gm107.fw", "gm107-board.bin"):
+                if not (firmware / filename).is_file():
+                    raise SystemExit(f"Missing M10 guest firmware: {firmware / filename}")
         kernel_args += " firmware_class.path=/repo/firmware"
     runtime_engines = 0 if args.no_runtime_engines else 1
     if args.bringup_level is not None:
